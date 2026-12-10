@@ -16,6 +16,7 @@ import {
   Clock3,
   Code2,
   FileUp,
+  Globe,
   HardDrive,
   LayoutTemplate,
   LoaderCircle,
@@ -379,12 +380,123 @@ export default function HomeScreen() {
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
   const [uploading, setUploading] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [fetchOpen, setFetchOpen] = useState(false);
+  const [fetchUrl, setFetchUrl] = useState("");
+  const [fetchCrawl, setFetchCrawl] = useState(false);
+  const [fetchMaxPages, setFetchMaxPages] = useState(3);
+  const [fetchKeepFixed, setFetchKeepFixed] = useState(false);
+  const [fetchingUrl, setFetchingUrl] = useState(false);
+  const [fetchError, setFetchError] = useState("");
+  const fetchAbortRef = useRef<AbortController | null>(null);
   const [mainTab, setMainTab] = useState<"projects" | "templates">("projects");
 
   useEffect(() => {
     setProjects(readProjects());
     setHydrated(true);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  function openFetchModal() {
+    setFetchError("");
+    setFetchOpen(true);
+  }
+
+  function closeFetchModal() {
+    if (fetchingUrl) {
+      fetchAbortRef.current?.abort();
+      setFetchingUrl(false);
+    }
+    setFetchOpen(false);
+  }
+
+  async function handleFetchSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const raw = fetchUrl.trim();
+    if (!raw) {
+      setFetchError("Masukkan URL website yang ingin diambil.");
+      return;
+    }
+
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    setFetchingUrl(true);
+    setFetchError("");
+
+    try {
+      const response = await fetch("/api/fetch-url", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: raw,
+          crawl: fetchCrawl,
+          maxPages: fetchMaxPages,
+          keepFixed: fetchKeepFixed,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const data = (await response.json().catch(() => null)) as
+          | { error?: string }
+          | null;
+        throw new Error(
+          data?.error || `Gagal mengambil website (HTTP ${response.status}).`,
+        );
+      }
+
+      const zipBlob = await response.blob();
+      const normalizedUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)
+        ? raw
+        : `https://${raw}`;
+      let hostLabel = "website";
+      try {
+        hostLabel = new URL(normalizedUrl).hostname.replace(/^www\./, "") || "website";
+      } catch {
+        hostLabel = "website";
+      }
+
+      const zipFile = new File([zipBlob], `${hostLabel}.zip`, {
+        type: "application/zip",
+      });
+      const imported = await importProjectZip(zipFile);
+      const project = makeProjectFromFiles(
+        cleanProjectName(hostLabel),
+        imported.files,
+        imported.entry,
+        "zip",
+        imported.rawFiles,
+      );
+      await saveProjectAsync(project);
+      setProjects(readProjects());
+      setFetchOpen(false);
+      setFetchingUrl(false);
+      toast(
+        `Website berhasil diambil (${project.fileCount ?? 1} file).`,
+        "success",
+      );
+      router.push(`/editor/${project.id}`);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        setFetchingUrl(false);
+        return;
+      }
+      setFetchError(
+        error instanceof Error
+          ? error.message
+          : "Gagal mengambil website. Periksa URL lalu coba lagi.",
+      );
+      setFetchingUrl(false);
+    } finally {
+      if (fetchAbortRef.current === controller) {
+        fetchAbortRef.current = null;
+      }
+    }
+  }
 
   function openCreate() {
     setName("");
@@ -441,6 +553,7 @@ export default function HomeScreen() {
           imported.files,
           imported.entry,
           "zip",
+          imported.rawFiles,
         );
         if (imported.backupMetadata) {
           if (imported.backupMetadata.versions) {
@@ -534,6 +647,18 @@ export default function HomeScreen() {
           </div>
           <button
             type="button"
+            onClick={openFetchModal}
+            disabled={uploading || fetchingUrl}
+            data-testid="nav-fetch-url-btn"
+            aria-label="Ambil dari URL"
+            title="Fetch website langsung dari URL"
+            className="focus-ring inline-flex h-9 items-center gap-2 rounded-lg border border-white/[0.09] bg-white/[0.025] px-3 text-xs font-medium text-zinc-300 transition hover:border-white/[0.15] hover:bg-white/[0.045] hover:text-white disabled:opacity-60"
+          >
+            <Globe className="size-3.5 text-emerald-400" />
+            <span className="hidden sm:inline">Ambil URL</span>
+          </button>
+          <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={uploading}
             aria-label="Upload HTML atau ZIP"
@@ -602,11 +727,21 @@ export default function HomeScreen() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={uploading}
+                disabled={uploading || fetchingUrl}
                 className="focus-ring inline-flex h-11 items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.025] px-4 text-[13px] font-medium text-zinc-300 transition hover:border-white/[0.16] hover:bg-white/[0.05] hover:text-white disabled:opacity-60"
               >
                 <FileUp className="size-4" />
                 Impor HTML / ZIP
+              </button>
+              <button
+                type="button"
+                onClick={openFetchModal}
+                disabled={uploading || fetchingUrl}
+                data-testid="hero-fetch-url-btn"
+                className="focus-ring inline-flex h-11 items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.08] px-4 text-[13px] font-medium text-emerald-200 transition hover:border-emerald-400/40 hover:bg-emerald-500/[0.14] hover:text-white disabled:opacity-60"
+              >
+                <Globe className="size-4 text-emerald-400" />
+                Ambil dari URL
               </button>
             </div>
             <div className="mt-7 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11px] text-zinc-600">
@@ -722,6 +857,14 @@ export default function HomeScreen() {
                   >
                     <Upload className="size-3.5" />
                     Impor HTML/ZIP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openFetchModal}
+                    className="focus-ring inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/[0.14]"
+                  >
+                    <Globe className="size-3.5" />
+                    Ambil dari URL
                   </button>
                 </div>
               </div>
@@ -966,6 +1109,143 @@ export default function HomeScreen() {
             </p>
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={fetchOpen}
+        onClose={closeFetchModal}
+        title="Ambil Website dari URL"
+        description="Render halaman live dengan Chromium headless dan ubah menjadi project statis yang siap diedit."
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={closeFetchModal}
+              className="focus-ring h-9 rounded-lg px-3 text-xs font-medium text-zinc-400 transition hover:bg-white/[0.04] hover:text-zinc-200"
+            >
+              {fetchingUrl ? "Batalkan" : "Batal"}
+            </button>
+            <button
+              type="submit"
+              form="fetch-url-form"
+              disabled={fetchingUrl}
+              data-testid="submit-fetch-url-btn"
+              className="focus-ring inline-flex h-9 items-center gap-2 rounded-lg bg-emerald-500 px-4 text-xs font-semibold text-[#08120c] transition hover:bg-emerald-400 disabled:opacity-60"
+            >
+              {fetchingUrl ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Globe className="size-3.5" />
+              )}
+              {fetchingUrl ? "Mengambil..." : "Ambil & Edit"}
+            </button>
+          </>
+        }
+      >
+        <form
+          id="fetch-url-form"
+          onSubmit={handleFetchSubmit}
+          className="space-y-4"
+        >
+          <div>
+            <label
+              htmlFor="fetch-url-input"
+              className="mb-1.5 block text-[11px] font-medium text-zinc-400"
+            >
+              URL Website
+            </label>
+            <input
+              id="fetch-url-input"
+              type="text"
+              value={fetchUrl}
+              onChange={(event) => setFetchUrl(event.target.value)}
+              disabled={fetchingUrl}
+              autoFocus
+              placeholder="https://example.com"
+              className="focus-ring h-10 w-full rounded-lg border border-white/[0.09] bg-white/[0.025] px-3 font-mono text-[12.5px] text-zinc-100 placeholder:text-zinc-600 transition hover:border-white/[0.13] focus:border-emerald-400/60 disabled:opacity-60"
+            />
+          </div>
+
+          <div className="space-y-3 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3.5">
+            <label className="flex cursor-pointer items-center justify-between gap-3">
+              <div>
+                <span className="block text-xs font-medium text-zinc-200">
+                  Crawl halaman internal
+                </span>
+                <span className="block text-[10.5px] text-zinc-500">
+                  Ikuti link satu domain dan simpan jadi project multi-halaman
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={fetchCrawl}
+                onChange={(event) => setFetchCrawl(event.target.checked)}
+                disabled={fetchingUrl}
+                className="size-4 accent-emerald-500"
+              />
+            </label>
+
+            {fetchCrawl ? (
+              <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5">
+                <label
+                  htmlFor="fetch-max-pages"
+                  className="text-[11px] text-zinc-400"
+                >
+                  Maksimal halaman (1–15)
+                </label>
+                <input
+                  id="fetch-max-pages"
+                  type="number"
+                  min={1}
+                  max={15}
+                  value={fetchMaxPages}
+                  onChange={(event) =>
+                    setFetchMaxPages(
+                      Math.min(15, Math.max(1, Number(event.target.value) || 1)),
+                    )
+                  }
+                  disabled={fetchingUrl}
+                  className="focus-ring h-8 w-20 rounded-md border border-white/[0.1] bg-black/30 px-2 text-center font-mono text-xs text-zinc-100"
+                />
+              </div>
+            ) : null}
+
+            <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-white/[0.06] pt-2.5">
+              <div>
+                <span className="block text-xs font-medium text-zinc-200">
+                  Pertahankan elemen melayang (fixed)
+                </span>
+                <span className="block text-[10.5px] text-zinc-500">
+                  Biarkan badge/tombol melayang selain header utama
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={fetchKeepFixed}
+                onChange={(event) => setFetchKeepFixed(event.target.checked)}
+                disabled={fetchingUrl}
+                className="size-4 accent-emerald-500"
+              />
+            </label>
+          </div>
+
+          {fetchingUrl ? (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] px-3.5 py-2.5 text-[11px] leading-5 text-emerald-200">
+              <LoaderCircle className="mt-0.5 size-3.5 shrink-0 animate-spin text-emerald-400" />
+              <span>
+                Sedang merender halaman, mengunduh aset (CSS, font, gambar), dan
+                mengemas ZIP. Biasanya 10–30 detik untuk 1 halaman, atau 1–4 menit
+                untuk mode crawl.
+              </span>
+            </div>
+          ) : null}
+
+          {fetchError ? (
+            <p className="rounded-lg border border-red-500/20 bg-red-500/[0.07] px-3 py-2 text-[11px] text-red-300">
+              {fetchError}
+            </p>
+          ) : null}
+        </form>
       </Modal>
 
       <ToastViewport toasts={toasts} dismiss={dismiss} />

@@ -29,9 +29,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PencilLine,
+  Play,
   Plus,
   Redo2,
+  Rocket,
   RotateCw,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
@@ -53,6 +56,7 @@ import LayersPanel from "@/components/editor/layers-panel";
 import PageManagerModal from "@/components/editor/page-manager-modal";
 import PageSettingsModal from "@/components/editor/page-settings-modal";
 import PropertiesPanel from "@/components/editor/properties-panel";
+import RunMonitorPanel from "@/components/editor/run-monitor-panel";
 import VersionHistoryModal from "@/components/editor/version-history-modal";
 import SaveTemplateModal from "@/components/templates/save-template-modal";
 import { Brand, BrandMark } from "@/components/brand";
@@ -78,6 +82,7 @@ import {
   updateElementHref,
   updateElementImageSource,
   updateElementInnerHtml,
+  updateElementMotion,
   updateElementStyle,
   updateElementText,
   updateInternalLinks,
@@ -96,6 +101,8 @@ import {
   type StyleKey,
 } from "@/lib/editor-messages";
 import { classSelectorFor, extractRulesForSelector } from "@/lib/css-rules";
+import type { ElementMotion } from "@/lib/motion-runtime";
+import { autoFixHtmlDocument } from "@/lib/quality";
 import { writeStyleRuleToProject } from "@/lib/style-files";
 import {
   bytesToBase64,
@@ -132,8 +139,24 @@ import {
 } from "@/lib/saved-sections";
 import {
   buildProjectPreview,
+  projectUsesModuleScripts,
   revokePreviewUrls,
 } from "@/lib/project-preview";
+import {
+  MAX_RUNNER_PROJECT_BYTES,
+  calculateProjectBytes,
+  formatByteSize,
+  resolvePreviewOrigin,
+  validatePreviewOrigin,
+} from "@/lib/preview-origin";
+import {
+  RUNNER_CHANNEL,
+  parseRunnerToEditorMessage,
+  type EditorToRunnerMessage,
+  type RunnerConsoleEvent,
+  type RunnerFilePayload,
+  type RunnerNetworkEvent,
+} from "@/lib/runner-messages";
 import { runProjectAudit } from "@/lib/quality";
 import { cn } from "@/lib/utils";
 
@@ -147,10 +170,12 @@ const CodePane = dynamic(() => import("@/components/editor/code-pane"), {
 });
 
 type LoadState = "loading" | "ready" | "missing" | "error";
+type EditorMode = Mode | "running";
 type ViewMode = "preview" | "code";
 type DeviceMode = "desktop" | "tablet" | "mobile";
 type SaveState = "saved" | "saving" | "error";
 type MobilePanel = "files" | "ai" | "properties" | null;
+type RunStatus = "idle" | "booting" | "ready" | "error";
 
 interface Snapshot {
   files: ProjectFiles;
@@ -219,7 +244,13 @@ function EditorSkeleton() {
   );
 }
 
-export default function EditorShell({ projectId }: { projectId: string }) {
+export default function EditorShell({
+  projectId,
+  configuredPreviewOrigin = "",
+}: {
+  projectId: string;
+  configuredPreviewOrigin?: string;
+}) {
   const router = useRouter();
   const { toasts, toast, dismiss } = useToast();
 
@@ -233,11 +264,20 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   });
   const [activeCodePath, setActiveCodePath] = useState("");
   const [srcDoc, setSrcDoc] = useState("");
+  const [previewHttpUrl, setPreviewHttpUrl] = useState<string | null>(null);
   const [previewKey, setPreviewKey] = useState(0);
   const [frameReady, setFrameReady] = useState(false);
   const [selection, setSelection] = useState<SelectedElement | null>(null);
-  const [mode, setMode] = useState<Mode>("editing");
+  const [mode, setMode] = useState<EditorMode>("editing");
   const [view, setView] = useState<ViewMode>("preview");
+  const [runStatus, setRunStatus] = useState<RunStatus>("idle");
+  const [runErrorMessage, setRunErrorMessage] = useState("");
+  const [runFrameUrl, setRunFrameUrl] = useState<string | null>(null);
+  const [runKey, setRunKey] = useState(0);
+  const [runMonitorOpen, setRunMonitorOpen] = useState(false);
+  const [runConsoleErrors, setRunConsoleErrors] = useState<RunnerConsoleEvent[]>([]);
+  const [runNetworkEvents, setRunNetworkEvents] = useState<RunnerNetworkEvent[]>([]);
+  const [runAllowedDomains, setRunAllowedDomains] = useState<string[]>([]);
   const [device, setDevice] = useState<DeviceMode>("desktop");
   const [customViewportWidth, setCustomViewportWidth] = useState(1280);
   const [customViewportHeight, setCustomViewportHeight] = useState(800);
@@ -298,12 +338,15 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   }, [isResizing]);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const runIframeRef = useRef<HTMLIFrameElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const historyRef = useRef<HistoryState>(history);
+  const rawFilesRef = useRef<ProjectFiles | null>(null);
+  const runFilesDirtyRef = useRef(false);
   const nameRef = useRef("");
   const activeCodePathRef = useRef("");
   const selectionRef = useRef<SelectedElement | null>(null);
-  const modeRef = useRef<Mode>("editing");
+  const modeRef = useRef<EditorMode>("editing");
   const viewRef = useRef<ViewMode>("preview");
   const baseProjectRef = useRef<Project | null>(null);
   const lastSavedRef = useRef<LastSaved | null>(null);
@@ -314,15 +357,33 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   const pendingSelectRef = useRef<{ id: string; scroll: boolean } | null>(null);
   const commandRef = useRef<(name: BridgeCommand) => void>(() => undefined);
   const sessionTokenRef = useRef<string>("");
+  const runStatusRef = useRef<RunStatus>("idle");
+  const runAllowedDomainsRef = useRef<string[]>([]);
+  const runSessionRef = useRef<{
+    sessionId: string;
+    sessionToken: string;
+    previewOrigin: string;
+    activePath: string;
+    initSent: boolean;
+    uploaded: boolean;
+  } | null>(null);
+  const runCleanupResolveRef = useRef<(() => void) | null>(null);
+  const previewOriginOverrideRef = useRef(configuredPreviewOrigin);
+  previewOriginOverrideRef.current = configuredPreviewOrigin;
 
   const applySelection = useCallback((next: SelectedElement | null) => {
     selectionRef.current = next;
     setSelection(next);
   }, []);
 
-  const updateMode = useCallback((next: Mode) => {
+  const updateMode = useCallback((next: EditorMode) => {
     modeRef.current = next;
     setMode(next);
+  }, []);
+
+  const updateRunStatus = useCallback((next: RunStatus) => {
+    runStatusRef.current = next;
+    setRunStatus(next);
   }, []);
 
   const updateView = useCallback((next: ViewMode) => {
@@ -376,6 +437,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
           : null;
         applySelection(null);
         setFrameReady(false);
+        setPreviewHttpUrl(null);
         setSrcDoc(preview.srcDoc);
         setPreviewKey((current) => current + 1);
       } catch {
@@ -409,6 +471,216 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     [],
   );
 
+  const syncRunFilesFromDiff = useCallback(
+    (prevFiles: ProjectFiles, nextFiles: ProjectFiles) => {
+      const currentRaw = rawFilesRef.current;
+      if (!currentRaw) {
+        runFilesDirtyRef.current = true;
+        return;
+      }
+      let changed = false;
+      const updatedRaw: ProjectFiles = { ...currentRaw };
+      for (const [path, file] of Object.entries(nextFiles)) {
+        if (prevFiles[path] !== file) {
+          updatedRaw[path] = file;
+          changed = true;
+        }
+      }
+      for (const path of Object.keys(prevFiles)) {
+        if (!(path in nextFiles) && path in updatedRaw) {
+          delete updatedRaw[path];
+          changed = true;
+        }
+      }
+      if (changed) {
+        rawFilesRef.current = updatedRaw;
+        runFilesDirtyRef.current = true;
+      }
+    },
+    [],
+  );
+
+  const postToRunner = useCallback((message: EditorToRunnerMessage): boolean => {
+    const session = runSessionRef.current;
+    const frame = runIframeRef.current;
+    if (!session || !frame?.contentWindow) return false;
+    try {
+      frame.contentWindow.postMessage(
+        { ...message, sessionToken: session.sessionToken },
+        session.previewOrigin,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const cleanupRunSession = useCallback(async () => {
+    const session = runSessionRef.current;
+    if (!session) return;
+    const frameWindow = runIframeRef.current?.contentWindow;
+    if (frameWindow) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          runCleanupResolveRef.current = null;
+          resolve();
+        };
+        runCleanupResolveRef.current = finish;
+        const timer = window.setTimeout(finish, 180);
+        try {
+          frameWindow.postMessage(
+            {
+              channel: RUNNER_CHANNEL,
+              sessionToken: session.sessionToken,
+              type: "cleanup-session",
+              payload: { sessionId: session.sessionId },
+            },
+            session.previewOrigin,
+          );
+        } catch {
+          window.clearTimeout(timer);
+          finish();
+        }
+      });
+    }
+    runSessionRef.current = null;
+    if (mountedRef.current) {
+      setRunFrameUrl(null);
+      updateRunStatus("idle");
+    }
+  }, [updateRunStatus]);
+
+  const sendRunnerSessionInit = useCallback(() => {
+    const session = runSessionRef.current;
+    if (!session || session.uploaded) return;
+    session.initSent = true;
+    postToRunner({
+      channel: RUNNER_CHANNEL,
+      type: "session-init",
+      payload: {
+        sessionId: session.sessionId,
+        activePath: session.activePath,
+        allowedDomains: runAllowedDomainsRef.current,
+      },
+    });
+  }, [postToRunner]);
+
+  const uploadFilesToRunner = useCallback(() => {
+    const session = runSessionRef.current;
+    if (!session || session.uploaded) return;
+    session.uploaded = true;
+    const runFiles = rawFilesRef.current ?? historyRef.current.present.files;
+    const entries = Object.entries(runFiles);
+
+    const MAX_BATCH_CHARS = 3 * 1024 * 1024;
+    const MAX_BATCH_COUNT = 50;
+    const batches: RunnerFilePayload[][] = [];
+    let currentBatch: RunnerFilePayload[] = [];
+    let currentChars = 0;
+
+    for (const [path, file] of entries) {
+      const size = file.content.length;
+      if (
+        currentBatch.length > 0 &&
+        (currentBatch.length >= MAX_BATCH_COUNT ||
+          currentChars + size > MAX_BATCH_CHARS)
+      ) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentChars = 0;
+      }
+      currentBatch.push({
+        path,
+        kind: file.kind,
+        content: file.content,
+        mime: file.mime,
+      });
+      currentChars += size;
+    }
+    if (currentBatch.length > 0 || batches.length === 0) {
+      batches.push(currentBatch);
+    }
+
+    for (let i = 0; i < batches.length; i += 1) {
+      postToRunner({
+        channel: RUNNER_CHANNEL,
+        type: "file-batch",
+        payload: {
+          sessionId: session.sessionId,
+          files: batches[i],
+          done: i === batches.length - 1,
+        },
+      });
+    }
+    runFilesDirtyRef.current = false;
+  }, [postToRunner]);
+
+  const startRunSession = useCallback(
+    async (targetPath?: string) => {
+      if (runSessionRef.current) {
+        await cleanupRunSession();
+      }
+      if (!mountedRef.current) return;
+
+      const editorOrigin =
+        typeof window !== "undefined" ? window.location.origin : "";
+      const candidateOrigin = resolvePreviewOrigin(
+        previewOriginOverrideRef.current,
+        editorOrigin,
+      );
+      const validation = validatePreviewOrigin(candidateOrigin, editorOrigin);
+      if (!validation.ok) {
+        setRunFrameUrl(null);
+        setRunErrorMessage(validation.reason);
+        updateRunStatus("error");
+        toast(validation.reason, "error");
+        return;
+      }
+
+      const runFiles = rawFilesRef.current ?? historyRef.current.present.files;
+      const totalBytes = calculateProjectBytes(runFiles);
+      if (totalBytes > MAX_RUNNER_PROJECT_BYTES) {
+        const msg = `Ukuran proyek (${formatByteSize(totalBytes)}) melebihi batas maksimal 100 MB untuk mode Jalankan.`;
+        setRunFrameUrl(null);
+        setRunErrorMessage(msg);
+        updateRunStatus("error");
+        toast(msg, "error");
+        return;
+      }
+
+      const sessionId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `run-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const sessionToken =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `${crypto.randomUUID()}-${crypto.randomUUID()}`
+          : `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+
+      const active =
+        targetPath || historyRef.current.present.activePath || "index.html";
+      runSessionRef.current = {
+        sessionId,
+        sessionToken,
+        previewOrigin: validation.origin,
+        activePath: active,
+        initSent: false,
+        uploaded: false,
+      };
+      runFilesDirtyRef.current = false;
+      setRunErrorMessage("");
+      setRunConsoleErrors([]);
+      setRunNetworkEvents([]);
+      updateRunStatus("booting");
+      setRunFrameUrl(`${validation.origin}/runner.html`);
+      setRunKey((k) => k + 1);
+    },
+    [cleanupRunSession, toast, updateRunStatus],
+  );
+
   const pushFiles = useCallback(
     (nextFiles: ProjectFiles, nextActivePath?: string) => {
       const current = historyRef.current;
@@ -420,6 +692,8 @@ export default function EditorShell({ projectId }: { projectId: string }) {
         return false;
       }
 
+      syncRunFilesFromDiff(current.present.files, nextFiles);
+
       const next: HistoryState = {
         past: [...current.past, current.present].slice(-MAX_HISTORY),
         present: { files: nextFiles, activePath },
@@ -429,7 +703,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
       setHistory(next);
       return true;
     },
-    [],
+    [syncRunFilesFromDiff],
   );
 
   const writeFile = useCallback(
@@ -461,7 +735,8 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   const navigateToPage = useCallback(
     (path: string) => {
       const current = historyRef.current;
-      const file = current.present.files[path];
+      const runFiles = rawFilesRef.current ?? current.present.files;
+      const file = current.present.files[path] ?? runFiles[path];
       if (!file || file.kind !== "text" || !isHtmlPath(path)) return false;
 
       updatePresent(current.present.files, path);
@@ -469,10 +744,37 @@ export default function EditorShell({ projectId }: { projectId: string }) {
       setActiveCodePath(path);
       updateView("preview");
       applySelection(null);
+
+      if (modeRef.current === "running") {
+        const session = runSessionRef.current;
+        if (
+          session &&
+          runStatusRef.current === "ready" &&
+          !runFilesDirtyRef.current
+        ) {
+          session.activePath = path;
+          postToRunner({
+            channel: RUNNER_CHANNEL,
+            type: "navigate",
+            payload: { sessionId: session.sessionId, path },
+          });
+        } else {
+          void startRunSession(path);
+        }
+        return true;
+      }
+
       refreshPreview(current.present.files, path);
       return true;
     },
-    [applySelection, refreshPreview, updatePresent, updateView],
+    [
+      applySelection,
+      postToRunner,
+      refreshPreview,
+      startRunSession,
+      updatePresent,
+      updateView,
+    ],
   );
 
   useEffect(() => {
@@ -486,6 +788,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   // Muat project sekali per id.
   useEffect(() => {
     let cancelled = false;
+    void cleanupRunSession();
     releasePreviewUrls();
     setLoadState("loading");
 
@@ -499,6 +802,14 @@ export default function EditorShell({ projectId }: { projectId: string }) {
         }
 
         const files = project.files ?? {};
+        rawFilesRef.current = project.rawFiles ? { ...project.rawFiles } : null;
+        runFilesDirtyRef.current = false;
+        runAllowedDomainsRef.current = [];
+        setRunAllowedDomains([]);
+        setRunConsoleErrors([]);
+        setRunNetworkEvents([]);
+        setRunMonitorOpen(false);
+        setRunErrorMessage("");
         const entry =
           findEntryHtml(files, project.entry) ??
           project.activePath ??
@@ -602,7 +913,9 @@ export default function EditorShell({ projectId }: { projectId: string }) {
         postToPreview({
           channel: PREVIEW_CHANNEL,
           type: "set-mode",
-          payload: { mode: modeRef.current },
+          payload: {
+            mode: modeRef.current === "editing" ? "editing" : "viewing",
+          },
         });
         flushPendingSelection();
         return;
@@ -726,6 +1039,145 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     writeFile,
   ]);
 
+  // Listener khusus untuk origin preview (Mode Jalankan)
+  useEffect(() => {
+    function handleRunnerMessage(event: MessageEvent) {
+      const session = runSessionRef.current;
+      const runWindow = runIframeRef.current?.contentWindow;
+      if (!session || !runWindow) return;
+
+      // Validasi ketat origin preview dan window source iframe
+      if (event.origin !== session.previewOrigin) return;
+      if (event.source !== runWindow) return;
+
+      const message = parseRunnerToEditorMessage(
+        event.data,
+        session.sessionToken,
+      );
+      if (!message) return;
+
+      if (message.type === "runner-boot") {
+        sendRunnerSessionInit();
+        return;
+      }
+
+      if (message.type === "session-ack") {
+        if (message.payload.sessionId !== session.sessionId) return;
+        uploadFilesToRunner();
+        return;
+      }
+
+      if (message.type === "runner-ready") {
+        if (message.payload.sessionId !== session.sessionId) return;
+        if (mountedRef.current) {
+          updateRunStatus("ready");
+        }
+        return;
+      }
+
+      if (message.type === "runner-error") {
+        if (mountedRef.current) {
+          setRunErrorMessage(message.payload.message);
+          updateRunStatus("error");
+          toast(message.payload.message, "error");
+        }
+        return;
+      }
+
+      if (message.type === "cleanup-ack") {
+        if (runCleanupResolveRef.current) {
+          runCleanupResolveRef.current();
+        }
+        return;
+      }
+
+      if (message.type === "page-loaded") {
+        if (message.payload.sessionId !== session.sessionId) return;
+        if (mountedRef.current) {
+          updateRunStatus("ready");
+        }
+        const loadedPath = message.payload.path;
+        const present = historyRef.current.present;
+        const rawFiles = rawFilesRef.current ?? present.files;
+        const candidatePath =
+          present.files[loadedPath] || rawFiles[loadedPath]
+            ? loadedPath
+            : present.files[`${loadedPath}.html`] ||
+                rawFiles[`${loadedPath}.html`]
+              ? `${loadedPath}.html`
+              : present.files[`${loadedPath}/index.html`] ||
+                  rawFiles[`${loadedPath}/index.html`]
+                ? `${loadedPath}/index.html`
+                : null;
+        if (
+          candidatePath &&
+          isHtmlPath(candidatePath) &&
+          candidatePath !== present.activePath
+        ) {
+          session.activePath = candidatePath;
+          updatePresent(present.files, candidatePath);
+          activeCodePathRef.current = candidatePath;
+          setActiveCodePath(candidatePath);
+        }
+        return;
+      }
+
+      if (message.type === "external-link") {
+        let href = message.payload.href.trim();
+        if (href.startsWith("//")) href = `https:${href}`;
+        let protocol = "";
+        try {
+          protocol = new URL(href).protocol;
+        } catch {
+          return;
+        }
+        if (!["http:", "https:", "mailto:", "tel:"].includes(protocol)) return;
+        try {
+          const opened = window.open(href, "_blank", "noopener,noreferrer");
+          if (opened) {
+            opened.opener = null;
+          } else {
+            toast(
+              "Tautan eksternal diblokir browser. Izinkan pop-up untuk membukanya.",
+              "info",
+            );
+          }
+        } catch {
+          toast("Tautan eksternal tidak dapat dibuka.", "error");
+        }
+        return;
+      }
+
+      if (message.type === "console-error") {
+        if (!mountedRef.current) return;
+        const entry: RunnerConsoleEvent = {
+          id: `ce-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ...message.payload,
+        };
+        setRunConsoleErrors((prev) => [...prev.slice(-199), entry]);
+        return;
+      }
+
+      if (message.type === "network-event") {
+        if (!mountedRef.current) return;
+        const entry: RunnerNetworkEvent = {
+          id: `ne-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ...message.payload,
+        };
+        setRunNetworkEvents((prev) => [...prev.slice(-199), entry]);
+      }
+    }
+
+    window.addEventListener("message", handleRunnerMessage);
+    return () => window.removeEventListener("message", handleRunnerMessage);
+  }, [
+    sendRunnerSessionInit,
+    toast,
+    updatePresent,
+    updateRunStatus,
+    uploadFilesToRunner,
+  ]);
+
   // Simpan otomatis dengan jeda singkat.
   useEffect(() => {
     if (loadState !== "ready" || !lastSavedRef.current) return;
@@ -759,6 +1211,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
       ...base,
       name: cleanProjectName(currentName),
       files: snapshot.files,
+      rawFiles: rawFilesRef.current ?? base.rawFiles,
       entry,
       activePath: snapshot.activePath,
       html: getTextFile(snapshot.files, entry) ?? "",
@@ -844,15 +1297,33 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   useEffect(() => {
     function handlePageHide() {
       flushProjectSilently();
+      const session = runSessionRef.current;
+      const frameWindow = runIframeRef.current?.contentWindow;
+      if (session && frameWindow) {
+        try {
+          frameWindow.postMessage(
+            {
+              channel: RUNNER_CHANNEL,
+              sessionToken: session.sessionToken,
+              type: "cleanup-session",
+              payload: { sessionId: session.sessionId },
+            },
+            session.previewOrigin,
+          );
+        } catch {
+          // Iframe's own pagehide also schedules SW cleanup
+        }
+      }
     }
     window.addEventListener("pagehide", handlePageHide);
     return () => {
       window.removeEventListener("pagehide", handlePageHide);
       flushProjectSilently();
+      void cleanupRunSession();
       releasePreviewUrls();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [releasePreviewUrls]);
+  }, [cleanupRunSession, releasePreviewUrls]);
 
   useEffect(() => {
     if (!mobilePanel) return;
@@ -907,10 +1378,24 @@ export default function EditorShell({ projectId }: { projectId: string }) {
       postToPreview({
         channel: PREVIEW_CHANNEL,
         type: "set-mode",
-        payload: { mode: modeRef.current },
+        payload: {
+          mode: modeRef.current === "editing" ? "editing" : "viewing",
+        },
       });
       flushPendingSelection();
     }, 30);
+  }
+
+  function handleRunFrameLoad() {
+    const session = runSessionRef.current;
+    if (!session || session.uploaded) return;
+    // Fallback if runner-boot arrived before/after onLoad
+    window.setTimeout(() => {
+      const current = runSessionRef.current;
+      if (current && current.sessionId === session.sessionId && !current.initSent) {
+        sendRunnerSessionInit();
+      }
+    }, 250);
   }
 
   function commitStructure(
@@ -1112,6 +1597,77 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     });
     writeFile(present.activePath, next);
     applySelection({ ...current, href: href.trim() });
+  }
+
+  function handleMotionChange(motion: Partial<ElementMotion>) {
+    const current = selectionRef.current;
+    if (!current) return;
+    const present = historyRef.current.present;
+    const html = getTextFile(present.files, present.activePath);
+    if (html === null) return;
+    const next = updateElementMotion(html, current.id, motion);
+    if (!next) return;
+    postToPreview({
+      channel: PREVIEW_CHANNEL,
+      type: "set-motion",
+      payload: { id: current.id, motion },
+    });
+    writeFile(present.activePath, next);
+    const nextMotion: ElementMotion =
+      motion.preset !== undefined && !motion.preset.trim()
+        ? { preset: "", duration: "", delay: "", easing: "", trigger: "" }
+        : {
+            preset: current.motion?.preset || "",
+            duration: current.motion?.duration || "",
+            delay: current.motion?.delay || "",
+            easing: current.motion?.easing || "",
+            trigger: current.motion?.trigger || "",
+            ...motion,
+          };
+    applySelection({ ...current, motion: nextMotion });
+  }
+
+  function handleAuditAutoFix(scope: "active" | "all") {
+    const present = historyRef.current.present;
+    const targets =
+      scope === "all"
+        ? Object.keys(present.files).filter(
+            (p) => isHtmlPath(p) && present.files[p]?.kind === "text",
+          )
+        : [present.activePath];
+    const nextFiles = { ...present.files };
+    let totalFixes = 0;
+
+    for (const filePath of targets) {
+      const file = nextFiles[filePath];
+      if (!file || file.kind !== "text") continue;
+      const result = autoFixHtmlDocument(file.content);
+      if (result.appliedCount > 0) {
+        totalFixes += result.appliedCount;
+        nextFiles[filePath] = { ...file, content: result.html };
+      }
+    }
+
+    if (totalFixes === 0) {
+      toast("Tidak ada masalah aman yang dapat diperbaiki otomatis.", "info");
+      return;
+    }
+
+    pushFiles(nextFiles);
+    toast(
+      `${totalFixes} perbaikan aman diterapkan (dapat di-Undo).`,
+      "success",
+    );
+  }
+
+  function handleReplayMotion() {
+    const current = selectionRef.current;
+    if (!current) return;
+    postToPreview({
+      channel: PREVIEW_CHANNEL,
+      type: "replay-motion",
+      payload: { id: current.id },
+    });
   }
 
   function handleSelectParent() {
@@ -1497,6 +2053,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     const current = historyRef.current;
     if (current.past.length === 0) return;
     const previous = current.past[current.past.length - 1];
+    syncRunFilesFromDiff(current.present.files, previous.files);
     const next: HistoryState = {
       past: current.past.slice(0, -1),
       present: previous,
@@ -1511,6 +2068,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     const current = historyRef.current;
     if (current.future.length === 0) return;
     const following = current.future[0];
+    syncRunFilesFromDiff(current.present.files, following.files);
     const next: HistoryState = {
       past: [...current.past, current.present].slice(-MAX_HISTORY),
       present: following,
@@ -1630,17 +2188,67 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     else if (name === "save-section") handleSaveSection();
   };
 
-  function handleModeChange(nextMode: Mode) {
+  function handleModeChange(nextMode: EditorMode) {
     if (nextMode === modeRef.current) return;
-    updateMode(nextMode);
-    if (nextMode === "viewing") {
+    const prevMode = modeRef.current;
+
+    if (nextMode === "running") {
       applySelection(null);
+      updateMode("running");
+      if (viewRef.current === "code") {
+        updateView("preview");
+      }
+      if (previewHttpUrl) {
+        setPreviewHttpUrl(null);
+      }
+      void startRunSession(historyRef.current.present.activePath);
+      return;
     }
+
+    const finishSwitch = () => {
+      if (!mountedRef.current) return;
+      updateMode(nextMode);
+      const present = historyRef.current.present;
+      if (nextMode === "viewing") {
+        applySelection(null);
+        if (projectUsesModuleScripts(present.files, present.activePath)) {
+          toast(
+            "Proyek ini memakai modul JavaScript. Gunakan mode Jalankan untuk mengeksekusi script secara terisolasi di origin terpisah.",
+            "info",
+          );
+        }
+      }
+      if (previewHttpUrl) {
+        setPreviewHttpUrl(null);
+        setPreviewKey((current) => current + 1);
+        return;
+      }
+      if (prevMode === "running") {
+        refreshPreview(present.files, present.activePath);
+        return;
+      }
+      postToPreview({
+        channel: PREVIEW_CHANNEL,
+        type: "set-mode",
+        payload: { mode: nextMode },
+      });
+    };
+
+    if (prevMode === "running") {
+      void cleanupRunSession().then(finishSwitch);
+      return;
+    }
+
+    finishSwitch();
+  }
+
+  function handleReplayAllMotion() {
+    if (viewRef.current !== "preview") return;
     postToPreview({
       channel: PREVIEW_CHANNEL,
-      type: "set-mode",
-      payload: { mode: nextMode },
+      type: "replay-all-motion",
     });
+    toast("Memutar animasi halaman.", "info");
   }
 
   function handleViewChange(nextView: ViewMode) {
@@ -1660,7 +2268,85 @@ export default function EditorShell({ projectId }: { projectId: string }) {
       }
     } else {
       const present = historyRef.current.present;
-      refreshPreview(present.files, present.activePath);
+      if (modeRef.current === "running") {
+        if (runFilesDirtyRef.current || !runSessionRef.current) {
+          void startRunSession(present.activePath);
+        }
+      } else {
+        refreshPreview(present.files, present.activePath);
+      }
+    }
+  }
+
+  function handleRunReload() {
+    const present = historyRef.current.present;
+    const session = runSessionRef.current;
+    if (
+      !session ||
+      runFilesDirtyRef.current ||
+      runStatusRef.current !== "ready"
+    ) {
+      void startRunSession(present.activePath);
+      return;
+    }
+    setRunConsoleErrors([]);
+    setRunNetworkEvents([]);
+    updateRunStatus("booting");
+    postToRunner({
+      channel: RUNNER_CHANNEL,
+      type: "reload",
+      payload: { sessionId: session.sessionId },
+    });
+  }
+
+  function handleAllowRunDomain(domain: string) {
+    const clean = domain.trim().toLowerCase();
+    if (!clean) return;
+    const next = runAllowedDomainsRef.current.includes(clean)
+      ? runAllowedDomainsRef.current
+      : [...runAllowedDomainsRef.current, clean];
+    runAllowedDomainsRef.current = next;
+    setRunAllowedDomains(next);
+
+    const session = runSessionRef.current;
+    if (session && runStatusRef.current === "ready") {
+      setRunConsoleErrors([]);
+      setRunNetworkEvents([]);
+      updateRunStatus("booting");
+      postToRunner({
+        channel: RUNNER_CHANNEL,
+        type: "allow-domains",
+        payload: {
+          sessionId: session.sessionId,
+          allowedDomains: next,
+          reload: true,
+        },
+      });
+    } else {
+      void startRunSession(historyRef.current.present.activePath);
+    }
+  }
+
+  function handleRevokeRunDomain(domain: string) {
+    const clean = domain.trim().toLowerCase();
+    const next = runAllowedDomainsRef.current.filter((d) => d !== clean);
+    runAllowedDomainsRef.current = next;
+    setRunAllowedDomains(next);
+
+    const session = runSessionRef.current;
+    if (session && runStatusRef.current === "ready") {
+      setRunConsoleErrors([]);
+      setRunNetworkEvents([]);
+      updateRunStatus("booting");
+      postToRunner({
+        channel: RUNNER_CHANNEL,
+        type: "allow-domains",
+        payload: {
+          sessionId: session.sessionId,
+          allowedDomains: next,
+          reload: true,
+        },
+      });
     }
   }
 
@@ -2131,9 +2817,16 @@ export default function EditorShell({ projectId }: { projectId: string }) {
     }
   }
 
-  function handleOpenInNewTab() {
+  async function handleOpenInNewTab() {
     try {
       const present = historyRef.current.present;
+      if (projectUsesModuleScripts(present.files, present.activePath)) {
+        toast(
+          "Proyek bermodul JS tidak dibuka langsung di origin editor; gunakan mode Jalankan untuk eksekusi aman di origin terpisah.",
+          "info",
+        );
+      }
+
       // Build clean preview document without editor bridge script
       const preview = buildProjectPreview(present.files, present.activePath, {
         withBridge: false,
@@ -2171,6 +2864,11 @@ export default function EditorShell({ projectId }: { projectId: string }) {
   }
 
   function handleRefreshPreview() {
+    if (modeRef.current === "running") {
+      handleRunReload();
+      toast("Preview Jalankan dimuat ulang.", "info");
+      return;
+    }
     setPreviewKey((k) => k + 1);
     toast("Preview dimuat ulang.", "info");
   }
@@ -2239,11 +2937,12 @@ export default function EditorShell({ projectId }: { projectId: string }) {
 
         {/* Center section: Controls (horizontally scrollable on small screens) */}
         <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto px-2">
-          {/* Mode Switcher: Sunting vs Lihat */}
+          {/* Mode Switcher: Edit vs Lihat vs Jalankan */}
           <div className="flex shrink-0 items-center rounded-lg border border-white/[0.08] bg-black/40 p-0.5">
-            <Tooltip content="Mode Sunting — Pilih & ubah elemen" shortcut="Ctrl+E">
+            <Tooltip content="Mode Edit — Pilih & ubah elemen" shortcut="Ctrl+E">
               <button
                 type="button"
+                data-testid="mode-edit-btn"
                 onClick={() => handleModeChange("editing")}
                 className={cn(
                   "focus-ring flex h-6 items-center gap-1 rounded-[5px] px-2 text-[10px] font-medium transition",
@@ -2254,12 +2953,13 @@ export default function EditorShell({ projectId }: { projectId: string }) {
                 aria-pressed={mode === "editing"}
               >
                 <PencilLine className="size-3" />
-                <span className="hidden sm:inline">Sunting</span>
+                <span className="hidden sm:inline">Edit</span>
               </button>
             </Tooltip>
-            <Tooltip content="Mode Lihat — Uji klik & navigasi">
+            <Tooltip content="Mode Lihat — Pratinjau statis tanpa seleksi">
               <button
                 type="button"
+                data-testid="mode-view-btn"
                 onClick={() => handleModeChange("viewing")}
                 className={cn(
                   "focus-ring flex h-6 items-center gap-1 rounded-[5px] px-2 text-[10px] font-medium transition",
@@ -2273,7 +2973,36 @@ export default function EditorShell({ projectId }: { projectId: string }) {
                 <span className="hidden sm:inline">Lihat</span>
               </button>
             </Tooltip>
+            <Tooltip content="Mode Jalankan — Jalankan JS & animasi lengkap di origin terpisah">
+              <button
+                type="button"
+                data-testid="mode-run-btn"
+                onClick={() => handleModeChange("running")}
+                className={cn(
+                  "focus-ring flex h-6 items-center gap-1 rounded-[5px] px-2 text-[10px] font-medium transition",
+                  mode === "running"
+                    ? "bg-emerald-500/20 text-emerald-300 shadow-sm ring-1 ring-emerald-500/30"
+                    : "text-zinc-500 hover:text-zinc-300",
+                )}
+                aria-pressed={mode === "running"}
+              >
+                <Rocket className="size-3" />
+                <span className="hidden sm:inline">Jalankan</span>
+              </button>
+            </Tooltip>
           </div>
+
+          <Tooltip content="Putar semua animasi di canvas">
+            <button
+              type="button"
+              onClick={handleReplayAllMotion}
+              data-testid="replay-all-motion-btn"
+              className="focus-ring flex h-7 shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-black/40 px-2 text-[10px] font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <Play className="size-2.5 text-emerald-400" />
+              <span className="hidden md:inline">Putar</span>
+            </button>
+          </Tooltip>
 
           <span className="h-3.5 w-px shrink-0 bg-white/[0.08]" />
 
@@ -2841,7 +3570,11 @@ export default function EditorShell({ projectId }: { projectId: string }) {
                       </span>
                       <span className="hidden shrink-0 text-zinc-700 sm:inline">·</span>
                       <span className="hidden shrink-0 sm:inline">
-                        {mode === "viewing" ? "lihat" : "sunting"}
+                        {mode === "running"
+                          ? "jalankan"
+                          : mode === "viewing"
+                            ? "lihat"
+                            : "edit"}
                       </span>
                     </div>
                   </div>
@@ -2926,32 +3659,168 @@ export default function EditorShell({ projectId }: { projectId: string }) {
                   </div>
                 </div>
 
+                {/* Run Mode Banner */}
+                {mode === "running" ? (
+                  <div
+                    data-testid="run-mode-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 border-x border-b border-white/[0.09] bg-[#14171c] px-3 py-1.5 text-[10.5px] text-zinc-300"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ShieldAlert className="size-3.5 shrink-0 text-amber-400" />
+                      <span className="truncate sm:whitespace-normal">
+                        <strong>Mode Jalankan (baca-saja):</strong> Perubahan DOM
+                        saat runtime tidak dipertahankan. Memuat script situs
+                        pihak lain tetap berisiko walau terisolasi.
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setRunMonitorOpen((v) => !v)}
+                        data-testid="run-monitor-toggle-btn"
+                        className={cn(
+                          "flex h-6 items-center gap-1.5 rounded-md border px-2 text-[10px] font-medium transition",
+                          runMonitorOpen
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                            : "border-white/10 bg-black/30 text-zinc-300 hover:bg-white/10",
+                        )}
+                      >
+                        <span>Pemantauan</span>
+                        {runConsoleErrors.length + runNetworkEvents.length > 0 ? (
+                          <span className="rounded bg-amber-500/25 px-1 font-mono text-[9px] text-amber-200">
+                            {runConsoleErrors.length + runNetworkEvents.length}
+                          </span>
+                        ) : null}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRunReload}
+                        data-testid="run-reload-btn"
+                        className="flex h-6 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                      >
+                        <RotateCw className="size-3" />
+                        <span>Muat Ulang</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {/* Iframe Preview Container */}
                 <div className="relative min-h-0 flex-1 overflow-hidden rounded-b-xl border border-white/[0.09] bg-white shadow-[0_20px_80px_rgba(0,0,0,0.5)]">
-                  <iframe
-                    key={previewKey}
-                    ref={iframeRef}
-                    title="Preview halaman"
-                    srcDoc={srcDoc}
-                    sandbox="allow-scripts"
-                    onLoad={handleFrameLoad}
-                    className="h-full w-full border-0 bg-white"
-                    style={{
-                      width: `${effectiveWidth}px`,
-                      height: `${100 / previewScale}%`,
-                      transform: `scale(${previewScale})`,
-                      transformOrigin: "top left",
-                    }}
-                  />
-                  {!frameReady ? (
-                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0b0b0e]">
-                      <div className="flex items-center gap-2 font-mono text-[10.5px] text-zinc-400">
-                        <LoaderCircle className="size-3.5 animate-spin text-blue-400" />
-                        Menyiapkan preview...
+                  {mode === "running" ? (
+                    runStatus === "error" || !runFrameUrl ? (
+                      <div
+                        data-testid="run-mode-error"
+                        className="flex h-full w-full flex-col items-center justify-center bg-[#0b0b0e] p-6 text-center text-zinc-300"
+                      >
+                        <ShieldAlert className="mb-3 size-8 text-red-400" />
+                        <h3 className="text-sm font-semibold text-white">
+                          Mode Jalankan Tidak Dapat Dimulai
+                        </h3>
+                        <p className="mt-1.5 max-w-md text-xs leading-5 text-zinc-400">
+                          {runErrorMessage ||
+                            "Menyiapkan lingkungan preview terisolasi..."}
+                        </p>
                       </div>
-                    </div>
-                  ) : null}
+                    ) : (
+                      (() => {
+                        const editorOrigin =
+                          typeof window !== "undefined"
+                            ? window.location.origin
+                            : "";
+                        const isSeparateOrigin = Boolean(
+                          editorOrigin &&
+                            runFrameUrl &&
+                            !runFrameUrl.startsWith(editorOrigin) &&
+                            validatePreviewOrigin(
+                              new URL(runFrameUrl).origin,
+                              editorOrigin,
+                            ).ok,
+                        );
+                        if (!isSeparateOrigin) {
+                          return (
+                            <div
+                              data-testid="run-mode-error"
+                              className="flex h-full w-full flex-col items-center justify-center bg-[#0b0b0e] p-6 text-center text-red-300"
+                            >
+                              Origin preview tidak valid atau sama dengan origin editor.
+                            </div>
+                          );
+                        }
+                        return (
+                          <>
+                            <iframe
+                              key={`run-${runKey}`}
+                              ref={runIframeRef}
+                              title="Preview Mode Jalankan"
+                              src={runFrameUrl}
+                              sandbox="allow-scripts allow-same-origin"
+                              referrerPolicy="no-referrer"
+                              onLoad={handleRunFrameLoad}
+                              className="h-full w-full border-0 bg-white"
+                              style={{
+                                width: `${effectiveWidth}px`,
+                                height: `${100 / previewScale}%`,
+                                transform: `scale(${previewScale})`,
+                                transformOrigin: "top left",
+                              }}
+                            />
+                            {runStatus !== "ready" ? (
+                              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0b0b0e]">
+                                <div className="flex items-center gap-2 font-mono text-[10.5px] text-zinc-400">
+                                  <LoaderCircle className="size-3.5 animate-spin text-emerald-400" />
+                                  Menyiapkan Mode Jalankan...
+                                </div>
+                              </div>
+                            ) : null}
+                          </>
+                        );
+                      })()
+                    )
+                  ) : (
+                    <>
+                      <iframe
+                        key={previewKey}
+                        ref={iframeRef}
+                        title="Preview halaman"
+                        src={previewHttpUrl ?? undefined}
+                        srcDoc={previewHttpUrl ? undefined : srcDoc}
+                        sandbox="allow-scripts"
+                        onLoad={handleFrameLoad}
+                        className="h-full w-full border-0 bg-white"
+                        style={{
+                          width: `${effectiveWidth}px`,
+                          height: `${100 / previewScale}%`,
+                          transform: `scale(${previewScale})`,
+                          transformOrigin: "top left",
+                        }}
+                      />
+                      {!frameReady ? (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0b0b0e]">
+                          <div className="flex items-center gap-2 font-mono text-[10.5px] text-zinc-400">
+                            <LoaderCircle className="size-3.5 animate-spin text-blue-400" />
+                            Menyiapkan preview...
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </div>
+
+                {mode === "running" && runMonitorOpen ? (
+                  <RunMonitorPanel
+                    consoleErrors={runConsoleErrors}
+                    networkEvents={runNetworkEvents}
+                    allowedDomains={runAllowedDomains}
+                    onAllowDomain={handleAllowRunDomain}
+                    onRevokeDomain={handleRevokeRunDomain}
+                    onClear={() => {
+                      setRunConsoleErrors([]);
+                      setRunNetworkEvents([]);
+                    }}
+                    onClose={() => setRunMonitorOpen(false)}
+                  />
+                ) : null}
               </div>
 
               {/* Floating Pages Button (Bottom-Left Corner of Preview) */}
@@ -3051,6 +3920,8 @@ export default function EditorShell({ projectId }: { projectId: string }) {
               imagePaths={projectImagePaths}
               responsiveOverrides={responsiveOverrides}
               onStyleChange={handleStyleChange}
+              onMotionChange={handleMotionChange}
+              onReplayMotion={handleReplayMotion}
               onTextChange={handleTextChange}
               onHrefChange={handleHrefChange}
               onImageUpload={(file) => void handleImageUpload(file)}
@@ -3167,6 +4038,8 @@ export default function EditorShell({ projectId }: { projectId: string }) {
                      imagePaths={projectImagePaths}
                      responsiveOverrides={responsiveOverrides}
                      onStyleChange={handleStyleChange}
+                     onMotionChange={handleMotionChange}
+                     onReplayMotion={handleReplayMotion}
                      onTextChange={handleTextChange}
                      onHrefChange={handleHrefChange}
                      onImageUpload={(file) => void handleImageUpload(file)}
@@ -3289,6 +4162,7 @@ export default function EditorShell({ projectId }: { projectId: string }) {
         onNavigateToPage={(pagePath) => {
           navigateToPage(pagePath);
         }}
+        onAutoFix={handleAuditAutoFix}
       />
       <SaveTemplateModal
         open={saveTemplateOpen}

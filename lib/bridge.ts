@@ -1057,7 +1057,14 @@ export const BRIDGE_SCRIPT = String.raw`
           ? sourceSrc
           : element.getAttribute("src") || "",
       hasChildren: element.children.length > 0,
-      style: style
+      style: style,
+      motion: {
+        preset: element.getAttribute("data-motion") || "",
+        duration: element.getAttribute("data-motion-duration") || "",
+        delay: element.getAttribute("data-motion-delay") || "",
+        easing: element.getAttribute("data-motion-easing") || "",
+        trigger: element.getAttribute("data-motion-trigger") || "",
+      }
     };
   }
 
@@ -1664,14 +1671,74 @@ export const BRIDGE_SCRIPT = String.raw`
     }
   }
 
+  function applyMotion(payload) {
+    if (!isRecord(payload) || !isSafeId(payload.id)) return;
+    var element = findElement(payload.id);
+    if (!element || !isRecord(payload.motion)) return;
+    var attrMap = {
+      preset: "data-motion",
+      duration: "data-motion-duration",
+      delay: "data-motion-delay",
+      easing: "data-motion-easing",
+      trigger: "data-motion-trigger"
+    };
+    if (typeof payload.motion.preset === "string" && !payload.motion.preset.trim()) {
+      Object.keys(attrMap).forEach(function (k) { element.removeAttribute(attrMap[k]); });
+      element.classList.remove("ve-motion-replaying");
+      return;
+    }
+    Object.keys(attrMap).forEach(function (k) {
+      var val = payload.motion[k];
+      if (typeof val !== "string") return;
+      var cleaned = val.trim();
+      if (cleaned) element.setAttribute(attrMap[k], cleaned);
+      else element.removeAttribute(attrMap[k]);
+    });
+    if (typeof window.__kanvasInitMotion === "function") {
+      window.__kanvasInitMotion();
+    }
+  }
+
+  function replayMotion(payload) {
+    if (!isRecord(payload) || !isSafeId(payload.id)) return;
+    var element = findElement(payload.id);
+    if (!element) return;
+    var dur = element.getAttribute("data-motion-duration") || "650";
+    var delay = element.getAttribute("data-motion-delay") || "0";
+    var easing = element.getAttribute("data-motion-easing") || "cubic-bezier(0.22, 1, 0.36, 1)";
+    element.style.setProperty("--ve-motion-duration", /^\\d+$/.test(dur) ? dur + "ms" : dur);
+    element.style.setProperty("--ve-motion-delay", /^\\d+$/.test(delay) ? delay + "ms" : delay);
+    element.style.setProperty("--ve-motion-easing", easing);
+    element.classList.remove("ve-motion-replaying");
+    void element.offsetWidth;
+    element.classList.add("ve-motion-replaying");
+    var totalMs = (parseInt(dur, 10) || 650) + (parseInt(delay, 10) || 0) + 150;
+    window.setTimeout(function () {
+      if (element && element.isConnected) element.classList.remove("ve-motion-replaying");
+    }, Math.min(8000, totalMs));
+  }
+
+  function replayAllMotion() {
+    if (typeof window.__kanvasReplayAllMotion === "function") {
+      window.__kanvasReplayAllMotion();
+    }
+  }
+
   function setMode(payload) {
     if (!isRecord(payload) || (payload.mode !== "editing" && payload.mode !== "viewing")) return;
     editing = payload.mode === "editing";
+    document.documentElement.setAttribute("data-ve-mode", editing ? "editing" : "viewing");
     if (!editing) {
       finishTextEditing();
       clearHover();
       hideRichTextToolbar();
       deselect(false);
+      Array.prototype.slice.call(document.querySelectorAll("[data-motion-state]")).forEach(function (el) {
+        el.removeAttribute("data-motion-state");
+      });
+    }
+    if (typeof window.__kanvasInitMotion === "function") {
+      window.__kanvasInitMotion();
     }
   }
 
@@ -1741,6 +1808,9 @@ export const BRIDGE_SCRIPT = String.raw`
     else if (data.type === "select-parent") selectParent(data.payload);
     else if (data.type === "select-child") selectChild(data.payload);
     else if (data.type === "set-css") applyCss(data.payload);
+    else if (data.type === "set-motion") applyMotion(data.payload);
+    else if (data.type === "replay-motion") replayMotion(data.payload);
+    else if (data.type === "replay-all-motion") replayAllMotion();
     else if (data.type === "select") {
       if (isRecord(data.payload) && isSafeId(data.payload.id)) {
         var target = findElement(data.payload.id);
@@ -1815,6 +1885,11 @@ export const BRIDGE_SCRIPT = String.raw`
     "click",
     function (event) {
       if (!editing) {
+        var widgetTrigger =
+          event.target && event.target.closest
+            ? event.target.closest(".w-dropdown-toggle, .w-tab-link, .w-slider-arrow-left, .w-slider-arrow-right, .w-slider-dot, .w-nav-button")
+            : null;
+        if (widgetTrigger) return;
         var anchor =
           event.target && event.target.closest
             ? event.target.closest("a[href], button[href], [data-href]")
@@ -1827,7 +1902,12 @@ export const BRIDGE_SCRIPT = String.raw`
       }
 
       hideContextMenu();
-      if (editingText && editingText.contains(event.target)) return;
+      if (editingText && editingText.contains(event.target)) {
+        if (event.target && event.target.closest && event.target.closest("a[href]")) {
+          event.preventDefault();
+        }
+        return;
+      }
       if (editingText) finishTextEditing();
 
       var element = resolveElement(event.target);
@@ -1840,6 +1920,15 @@ export const BRIDGE_SCRIPT = String.raw`
       event.stopPropagation();
       event.stopImmediatePropagation();
       selectElement(element, true, false, event.shiftKey);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "submit",
+    function (event) {
+      event.preventDefault();
+      event.stopPropagation();
     },
     true
   );

@@ -43,6 +43,7 @@ interface AuditModalProps {
   activePath?: string;
   onSelectElement: (id: string, pagePath?: string) => void;
   onNavigateToPage?: (path: string) => void;
+  onAutoFix?: (scope: "active" | "all") => void;
 }
 
 const CATEGORY_LABELS: Record<AuditCategory | "all", string> = {
@@ -63,6 +64,7 @@ export default function AuditModal({
   activePath = "index.html",
   onSelectElement,
   onNavigateToPage,
+  onAutoFix,
 }: AuditModalProps) {
   const [activeTab, setActiveTab] = useState<"issues" | "passed">("issues");
   const [selectedCategory, setSelectedCategory] = useState<AuditCategory | "all">("all");
@@ -158,6 +160,21 @@ export default function AuditModal({
             {report.disclaimer}
           </p>
           <div className="flex items-center gap-2 shrink-0 self-end">
+            {onAutoFix && report.issues.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onAutoFix(auditMode);
+                  setAuditKey((k) => k + 1);
+                }}
+                data-testid="audit-auto-fix-btn"
+                className="focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/15 px-3 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 hover:text-white"
+                title="Perbaiki otomatis masalah aksesibilitas, alt gambar, dan lebar responsif yang aman"
+              >
+                <Sparkles className="size-3.5 text-emerald-400" />
+                Perbaiki Masalah Aman
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => setAuditKey((k) => k + 1)}

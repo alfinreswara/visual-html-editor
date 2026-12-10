@@ -28,6 +28,8 @@ export interface Project {
   /** Snapshot of the entry HTML, kept for listing and backward compatibility. */
   html: string;
   files?: ProjectFiles;
+  /** Verbatim ZIP files (with scripts intact) for Run mode. */
+  rawFiles?: ProjectFiles;
   entry?: string;
   activePath?: string;
   source?: ProjectSource;
@@ -44,7 +46,7 @@ export interface Project {
 
 export const PROJECTS_STORAGE_KEY = "kanvas.projects.v1";
 export const MAX_HTML_FILE_BYTES = 5 * 1024 * 1024;
-export const MAX_ZIP_FILE_BYTES = 30 * 1024 * 1024;
+export const MAX_ZIP_FILE_BYTES = 50 * 1024 * 1024;
 
 const LOCAL_STORAGE_CHAR_LIMIT = 3_500_000;
 const DB_NAME = "kanvas.projects";
@@ -194,6 +196,7 @@ function metadataFor(project: Project, includeHtml: boolean): Project {
   return {
     ...project,
     files: {},
+    rawFiles: undefined,
     html: includeHtml ? project.html : "",
     storage: "indexeddb",
     summary: project.summary,
@@ -353,6 +356,7 @@ export function makeProjectFromFiles(
   files: ProjectFiles,
   entry: string,
   source: ProjectSource = "zip",
+  rawFiles?: ProjectFiles,
 ): Project {
   const now = Date.now();
   const html = getTextFile(files, entry) ?? "";
@@ -361,6 +365,7 @@ export function makeProjectFromFiles(
     name: cleanProjectName(name),
     html,
     files,
+    rawFiles,
     entry,
     activePath: entry,
     source,
@@ -421,7 +426,7 @@ export function validateHtmlFile(file: File): string | null {
 export function validateProjectFile(file: File): string | null {
   if (/\.zip$/i.test(file.name) || file.type === "application/zip") {
     if (file.size > MAX_ZIP_FILE_BYTES) {
-      return "Ukuran ZIP terlalu besar. Maksimal 30 MB.";
+      return "Ukuran ZIP terlalu besar. Maksimal 50 MB.";
     }
     return null;
   }

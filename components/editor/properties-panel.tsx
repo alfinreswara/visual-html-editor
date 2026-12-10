@@ -23,7 +23,9 @@ import {
   MousePointer2,
   Move,
   Palette,
+  Play,
   Plus,
+  RotateCcw,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -42,6 +44,12 @@ import {
   type SelectedElement,
   type StyleKey,
 } from "@/lib/editor-messages";
+import {
+  MOTION_EASING_OPTIONS,
+  MOTION_PRESET_OPTIONS,
+  MOTION_TRIGGER_OPTIONS,
+  type ElementMotion,
+} from "@/lib/motion-runtime";
 import { isTransparentColor, toHexColor } from "@/lib/colors";
 import { cn } from "@/lib/utils";
 
@@ -566,6 +574,8 @@ export default function PropertiesPanel({
   imagePaths,
   responsiveOverrides,
   onStyleChange,
+  onMotionChange,
+  onReplayMotion,
   onTextChange,
   onHrefChange,
   onImageUpload,
@@ -576,7 +586,7 @@ export default function PropertiesPanel({
   onClose,
 }: {
   selection: SelectedElement | null;
-  mode: "editing" | "viewing";
+  mode: "editing" | "viewing" | "running";
   device: "desktop" | "tablet" | "mobile";
   imagePaths: string[];
   responsiveOverrides?: Record<string, { tablet?: boolean; mobile?: boolean }>;
@@ -584,6 +594,8 @@ export default function PropertiesPanel({
     styles: Partial<ElementStyle>,
     targetClass: string | null,
   ) => void;
+  onMotionChange?: (motion: Partial<ElementMotion>) => void;
+  onReplayMotion?: () => void;
   onTextChange: (text: string) => void;
   onHrefChange: (href: string) => void;
   onImageUpload: (file: File) => void;
@@ -604,6 +616,7 @@ export default function PropertiesPanel({
     background: false,
     border: false,
     effects: false,
+    motion: true,
     position: false,
     media: true,
   });
@@ -712,12 +725,18 @@ export default function PropertiesPanel({
             </span>
           </div>
           <h3 className="text-xs font-medium text-zinc-200">
-            {mode === "viewing" ? "Mode Lihat Aktif" : "Belum Ada Elemen Terpilih"}
+            {mode === "running"
+              ? "Mode Jalankan Aktif"
+              : mode === "viewing"
+                ? "Mode Lihat Aktif"
+                : "Belum Ada Elemen Terpilih"}
           </h3>
           <p className="mt-1.5 max-w-[200px] text-[11px] leading-4 text-zinc-500">
-            {mode === "viewing"
-              ? "Beralih ke mode Sunting untuk memilih dan memodifikasi elemen di preview."
-              : "Klik elemen apa pun di preview atau pilih dari panel Layers."}
+            {mode === "running"
+              ? "Mode Jalankan bersifat baca-saja untuk seleksi elemen. Beralih ke mode Edit untuk memilih dan mengubah elemen."
+              : mode === "viewing"
+                ? "Beralih ke mode Edit untuk memilih dan memodifikasi elemen di preview."
+                : "Klik elemen apa pun di preview atau pilih dari panel Layers."}
           </p>
           {mode === "editing" ? (
             <div className="mt-4 flex flex-col items-center gap-1 text-[9.5px] text-zinc-500">
@@ -1657,6 +1676,168 @@ export default function PropertiesPanel({
                   className={FIELD_CLASS}
                 />
               </div>
+            </div>
+          </AccordionSection>
+
+          {/* 7b. ANIMASI & GERAKAN */}
+          <AccordionSection
+            title="Animasi & Gerakan"
+            icon={Play}
+            isOpen={Boolean(openSections.motion)}
+            hasValue={Boolean(selection?.motion?.preset)}
+            onToggle={() => toggleSection("motion")}
+          >
+            <div className="space-y-2.5">
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label
+                    htmlFor="motion-preset-select"
+                    className="text-[10px] font-medium text-zinc-400"
+                  >
+                    Efek Animasi
+                  </label>
+                  {selection?.motion?.preset ? (
+                    <button
+                      type="button"
+                      onClick={() => onMotionChange?.({ preset: "" })}
+                      className="inline-flex items-center gap-1 text-[9px] text-zinc-500 hover:text-zinc-200"
+                      title="Hapus animasi"
+                    >
+                      <RotateCcw className="size-2.5" />
+                      Reset
+                    </button>
+                  ) : null}
+                </div>
+                <select
+                  id="motion-preset-select"
+                  value={selection?.motion?.preset || ""}
+                  onChange={(e) => {
+                    const preset = e.target.value;
+                    if (!preset) {
+                      onMotionChange?.({ preset: "" });
+                    } else {
+                      onMotionChange?.({
+                        preset,
+                        duration: selection?.motion?.duration || "600",
+                        trigger: selection?.motion?.trigger || "scroll",
+                      });
+                    }
+                  }}
+                  className={cn(FIELD_CLASS, "cursor-pointer appearance-none")}
+                >
+                  {MOTION_PRESET_OPTIONS.map((opt) => (
+                    <option key={opt.value || "none"} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {selection?.motion?.preset ? (
+                <>
+                  <div>
+                    <label
+                      htmlFor="motion-trigger-select"
+                      className="mb-1 block text-[10px] font-medium text-zinc-400"
+                    >
+                      Pemicu (Trigger)
+                    </label>
+                    <select
+                      id="motion-trigger-select"
+                      value={selection.motion.trigger || "scroll"}
+                      onChange={(e) =>
+                        onMotionChange?.({ trigger: e.target.value })
+                      }
+                      className={cn(FIELD_CLASS, "cursor-pointer appearance-none")}
+                    >
+                      {MOTION_TRIGGER_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label
+                        htmlFor="motion-duration-input"
+                        className="mb-1 block text-[10px] font-medium text-zinc-400"
+                      >
+                        Durasi (ms)
+                      </label>
+                      <input
+                        id="motion-duration-input"
+                        type="number"
+                        min={100}
+                        max={5000}
+                        step={50}
+                        value={selection.motion.duration || "600"}
+                        onChange={(e) =>
+                          onMotionChange?.({ duration: e.target.value })
+                        }
+                        className={FIELD_CLASS}
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="motion-delay-input"
+                        className="mb-1 block text-[10px] font-medium text-zinc-400"
+                      >
+                        Delay (ms)
+                      </label>
+                      <input
+                        id="motion-delay-input"
+                        type="number"
+                        min={0}
+                        max={5000}
+                        step={50}
+                        value={selection.motion.delay || "0"}
+                        onChange={(e) =>
+                          onMotionChange?.({ delay: e.target.value })
+                        }
+                        className={FIELD_CLASS}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="motion-easing-select"
+                      className="mb-1 block text-[10px] font-medium text-zinc-400"
+                    >
+                      Easing
+                    </label>
+                    <select
+                      id="motion-easing-select"
+                      value={
+                        selection.motion.easing ||
+                        "cubic-bezier(0.22, 1, 0.36, 1)"
+                      }
+                      onChange={(e) =>
+                        onMotionChange?.({ easing: e.target.value })
+                      }
+                      className={cn(FIELD_CLASS, "cursor-pointer appearance-none")}
+                    >
+                      {MOTION_EASING_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onReplayMotion?.()}
+                    data-testid="replay-motion-btn"
+                    className="focus-ring flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-blue-500/30 bg-blue-500/10 text-[10.5px] font-medium text-blue-300 transition hover:bg-blue-500/20"
+                  >
+                    <Play className="size-3" />
+                    Putar Ulang Preview
+                  </button>
+                </>
+              ) : null}
             </div>
           </AccordionSection>
 

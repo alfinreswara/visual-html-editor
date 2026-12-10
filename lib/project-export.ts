@@ -1,7 +1,49 @@
 import JSZip from "jszip";
 import { getExportHtml } from "@/lib/html";
+import {
+  MOTION_BASE_CSS,
+  MOTION_RUNTIME_SCRIPT,
+  hasMotionFeatures,
+} from "@/lib/motion-runtime";
 import { isHtmlPath, type ProjectFiles } from "@/lib/project-files";
 import { cleanProjectName, slugify, type Project, type ProjectSource } from "@/lib/projects";
+
+function pickUniqueAssetPath(files: ProjectFiles, preferred: string): string {
+  if (!files[preferred]) return preferred;
+  const dot = preferred.lastIndexOf(".");
+  const base = dot >= 0 ? preferred.slice(0, dot) : preferred;
+  const ext = dot >= 0 ? preferred.slice(dot) : "";
+  let idx = 1;
+  while (files[`${base}-${idx}${ext}`]) idx += 1;
+  return `${base}-${idx}${ext}`;
+}
+
+function relativeAssetHref(fromHtmlPath: string, assetPath: string): string {
+  const parts = fromHtmlPath.split("/").filter(Boolean);
+  const depth = Math.max(0, parts.length - 1);
+  return depth > 0 ? `${"../".repeat(depth)}${assetPath}` : assetPath;
+}
+
+function injectExportMotionAssets(
+  html: string,
+  cssHref: string,
+  jsHref: string,
+): string {
+  let out = html;
+  const linkTag = `<link rel="stylesheet" href="${cssHref}" />`;
+  const scriptTag = `<script src="${jsHref}" defer></script>`;
+  if (/<\/head>/i.test(out)) {
+    out = out.replace(/<\/head>/i, `  ${linkTag}\n</head>`);
+  } else {
+    out = `${linkTag}\n${out}`;
+  }
+  if (/<\/body>/i.test(out)) {
+    out = out.replace(/<\/body>/i, `  ${scriptTag}\n</body>`);
+  } else {
+    out = `${out}\n${scriptTag}`;
+  }
+  return out;
+}
 
 export interface ProjectZipResult {
   blob: Blob;
@@ -33,6 +75,26 @@ export async function createProjectZip(
   const zip = new JSZip();
   const entries: string[] = [];
 
+  const htmlContents = new Map<string, string>();
+  let anyMotionHtml = false;
+  for (const path of paths) {
+    const file = files[path];
+    if (file.kind === "text" && isHtmlPath(path)) {
+      const exportedHtml = getExportHtml(file.content);
+      htmlContents.set(path, exportedHtml);
+      if (hasMotionFeatures(exportedHtml)) {
+        anyMotionHtml = true;
+      }
+    }
+  }
+
+  const motionCssPath = anyMotionHtml
+    ? pickUniqueAssetPath(files, "assets/motion.css")
+    : "";
+  const motionJsPath = anyMotionHtml
+    ? pickUniqueAssetPath(files, "assets/motion.js")
+    : "";
+
   for (const path of paths) {
     const file = files[path];
     const exportPath = singleTemplate ? `${filename}.html` : path;
@@ -43,8 +105,21 @@ export async function createProjectZip(
       continue;
     }
 
-    const content = isHtmlPath(path) ? getExportHtml(file.content) : file.content;
+    let content = htmlContents.get(path) ?? file.content;
+    if (isHtmlPath(path) && anyMotionHtml && hasMotionFeatures(content)) {
+      content = injectExportMotionAssets(
+        content,
+        relativeAssetHref(exportPath, motionCssPath),
+        relativeAssetHref(exportPath, motionJsPath),
+      );
+    }
     zip.file(exportPath, content);
+  }
+
+  if (anyMotionHtml) {
+    zip.file(motionCssPath, MOTION_BASE_CSS);
+    zip.file(motionJsPath, MOTION_RUNTIME_SCRIPT);
+    entries.push(motionCssPath, motionJsPath);
   }
 
   const blob = await zip.generateAsync({

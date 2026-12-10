@@ -1,9 +1,12 @@
-import { buildPreviewDocument } from "@/lib/html";
+import {
+  buildPreviewDocument,
+  injectStandaloneMotionRuntime,
+} from "@/lib/html";
+import { hasMotionFeatures } from "@/lib/motion-runtime";
 import {
   getTextFile,
   isCssPath,
   isHtmlPath,
-  projectFileUrl,
   resolveProjectReference,
   type ProjectFile,
   type ProjectFiles,
@@ -15,49 +18,160 @@ export interface ProjectPreview {
 }
 
 const CSS_URL_PATTERN = /url\(\s*(['"]?)(.*?)\1\s*\)/gi;
+const CSS_IMPORT_PATTERN =
+  /@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)|"([^"]*)"|'([^']*)')([^;]*);/gi;
+
+/**
+ * WeakMap cache keyed by immutable ProjectFile instances so repeated preview
+ * builds (e.g. during style/text edits) reuse encoded data: URLs in O(1) and
+ * release memory automatically once files are replaced or closed.
+ */
+const DATA_URL_CACHE = new WeakMap<ProjectFile, string>();
+
+function encodeUtf8ToBase64(text: string): string {
+  if (typeof TextEncoder !== "undefined" && typeof btoa === "function") {
+    const bytes = new TextEncoder().encode(text);
+    const chunkSize = 0x8000;
+    const chunks: string[] = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+    }
+    return btoa(chunks.join(""));
+  }
+  return Buffer.from(text, "utf8").toString("base64");
+}
+
+function projectFileToDataUrl(file: ProjectFile): string {
+  const cached = DATA_URL_CACHE.get(file);
+  if (cached) return cached;
+
+  const cleanMime = (file.mime || "application/octet-stream").split(";")[0].trim();
+  const base64 =
+    file.kind === "binary" ? file.content : encodeUtf8ToBase64(file.content);
+  const dataUrl = `data:${cleanMime};base64,${base64}`;
+  DATA_URL_CACHE.set(file, dataUrl);
+  return dataUrl;
+}
 
 function withHash(url: string, hash: string): string {
   return hash ? `${url}${hash}` : url;
 }
 
-function resolveAssetUrl(
+function resolveAssetDataUrl(
   fromPath: string,
   reference: string,
-  urlMap: Map<string, string>,
+  files: ProjectFiles,
 ): string | null {
   const resolved = resolveProjectReference(fromPath, reference);
   if (!resolved) return null;
-  const url = urlMap.get(resolved.path);
-  return url ? withHash(url, resolved.hash) : null;
+  const file = files[resolved.path];
+  if (!file || isHtmlPath(resolved.path)) return null;
+  return withHash(projectFileToDataUrl(file), resolved.hash);
 }
 
 function rewriteCssUrls(
   css: string,
   fromPath: string,
-  urlMap: Map<string, string>,
+  files: ProjectFiles,
 ): string {
   return css.replace(CSS_URL_PATTERN, (match, quote: string, raw: string) => {
-    const url = resolveAssetUrl(fromPath, raw, urlMap);
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#") || /^(data:|blob:)/i.test(trimmed)) {
+      return match;
+    }
+    const url = resolveAssetDataUrl(fromPath, trimmed, files);
     if (!url) return match;
     const wrapper = quote || '"';
     return `url(${wrapper}${url}${wrapper})`;
   });
 }
 
+function inlineAndRewriteCss(
+  cssPath: string,
+  files: ProjectFiles,
+  seenCssPaths: Set<string>,
+  depth = 0,
+): string {
+  if (depth > 5 || seenCssPaths.has(cssPath)) return "";
+  const file = files[cssPath];
+  if (!file || file.kind !== "text") return "";
+
+  seenCssPaths.add(cssPath);
+  const inlined = file.content.replace(
+    CSS_IMPORT_PATTERN,
+    (match, u1, u2, u3, u4, u5, trailing: string) => {
+      const rawUrl = (u1 ?? u2 ?? u3 ?? u4 ?? u5 ?? "").trim();
+      const resolved = resolveProjectReference(cssPath, rawUrl);
+      if (!resolved || !isCssPath(resolved.path) || !files[resolved.path]) {
+        return match;
+      }
+      const imported = inlineAndRewriteCss(
+        resolved.path,
+        files,
+        seenCssPaths,
+        depth + 1,
+      );
+      const media = (trailing || "").trim();
+      if (media && !/^layer\b/i.test(media)) {
+        return `@media ${media} {\n${imported}\n}`;
+      }
+      return imported;
+    },
+  );
+
+  return rewriteCssUrls(inlined, cssPath, files);
+}
+
+function escapeStyleText(cssText: string): string {
+  return cssText.replace(/<\/style/gi, "\\3c /style");
+}
+
+function parseSrcsetEntries(
+  srcsetValue: string,
+): Array<{ url: string; descriptor: string }> {
+  const results: Array<{ url: string; descriptor: string }> = [];
+  const input = srcsetValue.trim();
+  let i = 0;
+
+  while (i < input.length) {
+    while (i < input.length && (input[i] === "," || /\s/.test(input[i]))) i += 1;
+    if (i >= input.length) break;
+
+    let urlEnd = i;
+    while (urlEnd < input.length && !/\s/.test(input[urlEnd])) urlEnd += 1;
+    let url = input.slice(i, urlEnd);
+    i = urlEnd;
+
+    if (url.endsWith(",")) {
+      url = url.replace(/,+$/, "");
+      if (url) results.push({ url, descriptor: "" });
+      continue;
+    }
+
+    while (i < input.length && /\s/.test(input[i])) i += 1;
+
+    let descEnd = i;
+    while (descEnd < input.length && input[descEnd] !== ",") descEnd += 1;
+    const descriptor = input.slice(i, descEnd).trim();
+    i = descEnd + 1;
+
+    if (url) {
+      results.push({ url, descriptor });
+    }
+  }
+
+  return results;
+}
+
 function rewriteSrcset(
   value: string,
   fromPath: string,
-  urlMap: Map<string, string>,
+  files: ProjectFiles,
 ): string {
-  return value
-    .split(",")
-    .map((entry) => {
-      const trimmed = entry.trim();
-      if (!trimmed) return trimmed;
-      const parts = trimmed.split(/\s+/);
-      const url = resolveAssetUrl(fromPath, parts[0], urlMap);
-      if (url) parts[0] = url;
-      return parts.join(" ");
+  return parseSrcsetEntries(value)
+    .map(({ url, descriptor }) => {
+      const resolvedUrl = resolveAssetDataUrl(fromPath, url, files) ?? url;
+      return descriptor ? `${resolvedUrl} ${descriptor}` : resolvedUrl;
     })
     .filter(Boolean)
     .join(", ");
@@ -67,37 +181,76 @@ function rewriteAttribute(
   element: Element,
   attribute: string,
   fromPath: string,
-  urlMap: Map<string, string>,
+  files: ProjectFiles,
 ): void {
   const raw = element.getAttribute(attribute);
   if (!raw) return;
-  const url = resolveAssetUrl(fromPath, raw, urlMap);
+  const url = resolveAssetDataUrl(fromPath, raw, files);
   if (url) element.setAttribute(attribute, url);
 }
 
 function rewriteHtmlDocument(
   html: string,
   htmlPath: string,
-  urlMap: Map<string, string>,
+  files: ProjectFiles,
+  options?: { disableModuleScripts?: boolean },
 ): string {
   if (typeof DOMParser === "undefined") {
     return html;
   }
   const doc = new DOMParser().parseFromString(html, "text/html");
+  const seenCssPaths = new Set<string>();
 
   doc.querySelectorAll("link[href]").forEach((element) => {
     const rel = (element.getAttribute("rel") ?? "").toLowerCase();
+    const relTokens = rel.split(/\s+/);
+    const href = element.getAttribute("href");
+    if (!href) return;
+
+    if (relTokens.includes("modulepreload")) {
+      element.remove();
+      return;
+    }
+
+    if (relTokens.includes("stylesheet")) {
+      const resolved = resolveProjectReference(htmlPath, href);
+      if (resolved && isCssPath(resolved.path) && files[resolved.path]?.kind === "text") {
+        const cssText = inlineAndRewriteCss(resolved.path, files, seenCssPaths);
+        const media = (element.getAttribute("media") ?? "").trim();
+        const wrappedCss =
+          media && media.toLowerCase() !== "all"
+            ? `@media ${media} {\n${cssText}\n}`
+            : cssText;
+        const styleEl = doc.createElement("style");
+        styleEl.setAttribute("data-ve-inlined-stylesheet", resolved.path);
+        styleEl.textContent = escapeStyleText(wrappedCss);
+        element.replaceWith(styleEl);
+        return;
+      }
+    }
+
     if (
-      rel.split(/\s+/).some((part) =>
-        ["stylesheet", "icon", "preload", "modulepreload"].includes(part),
+      relTokens.some((part) =>
+        ["stylesheet", "icon", "apple-touch-icon", "mask-icon", "preload"].includes(part),
       )
     ) {
-      rewriteAttribute(element, "href", htmlPath, urlMap);
+      rewriteAttribute(element, "href", htmlPath, files);
     }
   });
 
-  doc.querySelectorAll("script[src]").forEach((element) => {
-    rewriteAttribute(element, "src", htmlPath, urlMap);
+  doc.querySelectorAll("script").forEach((element) => {
+    const type = (element.getAttribute("type") ?? "").toLowerCase().trim();
+    const hasSrc = element.hasAttribute("src");
+    if (
+      options?.disableModuleScripts &&
+      (type === "module" || element.hasAttribute("data-uncage-runtime"))
+    ) {
+      element.remove();
+      return;
+    }
+    if (hasSrc) {
+      rewriteAttribute(element, "src", htmlPath, files);
+    }
   });
 
   doc
@@ -109,42 +262,43 @@ function rewriteHtmlDocument(
         const source = element.getAttribute("src");
         if (source) element.setAttribute("data-ve-source-src", source);
       }
-      rewriteAttribute(element, "src", htmlPath, urlMap);
+      rewriteAttribute(element, "src", htmlPath, files);
     });
 
   doc.querySelectorAll("object[data]").forEach((element) => {
-    rewriteAttribute(element, "data", htmlPath, urlMap);
+    rewriteAttribute(element, "data", htmlPath, files);
   });
 
   doc.querySelectorAll("video[poster]").forEach((element) => {
-    rewriteAttribute(element, "poster", htmlPath, urlMap);
+    rewriteAttribute(element, "poster", htmlPath, files);
   });
 
   doc.querySelectorAll("img[srcset], source[srcset]").forEach((element) => {
     const value = element.getAttribute("srcset");
     if (value) {
-      element.setAttribute(
-        "srcset",
-        rewriteSrcset(value, htmlPath, urlMap),
-      );
+      element.setAttribute("srcset", rewriteSrcset(value, htmlPath, files));
+    }
+  });
+
+  doc.querySelectorAll("image, use").forEach((element) => {
+    for (const attrName of ["href", "xlink:href"]) {
+      const val = element.getAttribute(attrName);
+      if (!val || val.trim().startsWith("#")) continue;
+      rewriteAttribute(element, attrName, htmlPath, files);
     }
   });
 
   doc.querySelectorAll("style").forEach((element) => {
-    element.textContent = rewriteCssUrls(
-      element.textContent ?? "",
-      htmlPath,
-      urlMap,
+    if (element.hasAttribute("data-ve-inlined-stylesheet")) return;
+    element.textContent = escapeStyleText(
+      rewriteCssUrls(element.textContent ?? "", htmlPath, files),
     );
   });
 
   doc.querySelectorAll("[style]").forEach((element) => {
     const value = element.getAttribute("style");
     if (value) {
-      element.setAttribute(
-        "style",
-        rewriteCssUrls(value, htmlPath, urlMap),
-      );
+      element.setAttribute("style", rewriteCssUrls(value, htmlPath, files));
     }
   });
 
@@ -154,10 +308,22 @@ function rewriteHtmlDocument(
   return `${doctype}\n${doc.documentElement.outerHTML}`;
 }
 
+export function projectUsesModuleScripts(
+  files: ProjectFiles,
+  htmlPath: string,
+): boolean {
+  const html = getTextFile(files, htmlPath);
+  if (!html) return false;
+  return (
+    /<script[^>]*\btype\s*=\s*["']?module["']?/i.test(html) ||
+    /<script[^>]*\bdata-uncage-runtime\b/i.test(html)
+  );
+}
+
 /**
- * Builds a preview document with all local references replaced by in-memory
- * blob URLs. The caller owns the returned URLs and must revoke them when the
- * preview is replaced or the editor closes.
+ * Builds a self-contained preview document with local stylesheets inlined and
+ * referenced project assets encoded as cached data: URLs so preview works inside
+ * an opaque-origin sandboxed iframe (`sandbox="allow-scripts"` without `allow-same-origin`).
  */
 export function buildProjectPreview(
   files: ProjectFiles,
@@ -172,47 +338,20 @@ export function buildProjectPreview(
     throw new Error("File aktif bukan halaman HTML.");
   }
 
-  const urls: string[] = [];
-  const urlMap = new Map<string, string>();
-
-  const makeUrl = (path: string, file: ProjectFile): string => {
-    const url = URL.createObjectURL(projectFileUrl(file));
-    urls.push(url);
-    urlMap.set(path, url);
-    return url;
-  };
-
-  try {
-    // Aset non-CSS lebih dulu agar URL-nya tersedia saat url() di CSS ditulis
-    // ulang. File CSS dibuat setelahnya karena isinya ikut ditransformasi.
-    for (const [path, file] of Object.entries(files)) {
-      if (isHtmlPath(path) || isCssPath(path)) continue;
-      makeUrl(path, file);
-    }
-
-    for (const [path, file] of Object.entries(files)) {
-      if (!isCssPath(path) || file.kind !== "text") continue;
-      const rewritten = rewriteCssUrls(file.content, path, urlMap);
-      const url = URL.createObjectURL(
-        new Blob([rewritten], { type: file.mime }),
-      );
-      urls.push(url);
-      urlMap.set(path, url);
-    }
-
-    const transformed = rewriteHtmlDocument(html, htmlPath, urlMap);
-    const withBridge = options?.withBridge !== false;
-    const srcDoc = withBridge
-      ? buildPreviewDocument(transformed, {
-          sessionToken: options?.sessionToken,
-          parentOrigin: options?.parentOrigin,
-        })
+  const withBridge = options?.withBridge !== false;
+  const transformed = rewriteHtmlDocument(html, htmlPath, files, {
+    disableModuleScripts: withBridge,
+  });
+  const srcDoc = withBridge
+    ? buildPreviewDocument(transformed, {
+        sessionToken: options?.sessionToken,
+        parentOrigin: options?.parentOrigin,
+      })
+    : hasMotionFeatures(transformed)
+      ? injectStandaloneMotionRuntime(transformed)
       : transformed;
-    return { srcDoc, urls };
-  } catch (error) {
-    for (const url of urls) URL.revokeObjectURL(url);
-    throw error;
-  }
+
+  return { srcDoc, urls: [] };
 }
 
 export function revokePreviewUrls(urls: string[]): void {

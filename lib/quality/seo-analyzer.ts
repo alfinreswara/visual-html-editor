@@ -259,10 +259,14 @@ export function analyzeSeo(
     });
   }
 
-  // 8. Image Alt Attributes for SEO
+  // 8. Image Alt Attributes for SEO (skip explicitly decorative images)
   const images = doc.querySelectorAll("img");
   let missingAltImages = 0;
   images.forEach((img, idx) => {
+    const role = (img.getAttribute("role") || "").toLowerCase().trim();
+    const ariaHidden = (img.getAttribute("aria-hidden") || "").toLowerCase().trim();
+    if (role === "presentation" || role === "none" || ariaHidden === "true") return;
+
     const alt = img.getAttribute("alt");
     if (alt === null || alt.trim() === "") {
       missingAltImages++;

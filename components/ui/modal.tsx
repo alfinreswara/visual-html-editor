@@ -53,11 +53,11 @@ export function Modal({
         aria-labelledby={titleId}
         aria-describedby={description ? descriptionId : undefined}
         className={cn(
-          "animate-fade-in w-full max-w-lg overflow-hidden rounded-2xl border border-white/10 bg-[#111114] shadow-[0_32px_100px_rgba(0,0,0,0.65)]",
+          "animate-fade-in flex max-h-[calc(100dvh-1.5rem)] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#111114] shadow-[0_32px_100px_rgba(0,0,0,0.65)] sm:max-h-[calc(100dvh-3rem)]",
           className,
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-white/[0.07] px-5 py-4 sm:px-6">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-white/[0.07] px-5 py-4 sm:px-6">
           <div>
             <h2
               id={titleId}
@@ -83,9 +83,9 @@ export function Modal({
             <X className="size-4" />
           </button>
         </div>
-        <div className="px-5 py-5 sm:px-6">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">{children}</div>
         {footer ? (
-          <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-black/10 px-5 py-3.5 sm:px-6">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.07] bg-black/10 px-5 py-3.5 sm:px-6">
             {footer}
           </div>
         ) : null}

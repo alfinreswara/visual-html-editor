@@ -102,7 +102,7 @@ export default function LayersPanel({
   html: string;
   selectionId: string | null;
   selectionTag: string | null;
-  mode: "editing" | "viewing";
+  mode: "editing" | "viewing" | "running";
   onSelect: (id: string) => void;
   onAdd: (kind: NewElementKind, position: InsertPosition) => void;
   onDuplicate: () => void;

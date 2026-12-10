@@ -1,3 +1,5 @@
+import type { ElementMotion } from "@/lib/motion-runtime";
+
 export const PREVIEW_CHANNEL = "kanvas-preview-v1";
 
 export const STYLE_KEYS = [
@@ -182,6 +184,7 @@ export interface SelectedElement {
   src: string;
   hasChildren: boolean;
   style: ElementStyle;
+  motion?: ElementMotion;
 }
 
 export type PreviewMode = "editing" | "viewing";
@@ -232,6 +235,9 @@ export type ParentToBridgeMessage =
   | Envelope<"select-parent", { id: string }>
   | Envelope<"select-child", { id: string }>
   | Envelope<"select", { id: string; scroll?: boolean }>
+  | Envelope<"set-motion", { id: string; motion: Partial<ElementMotion> }>
+  | Envelope<"replay-motion", { id: string }>
+  | Envelope<"replay-all-motion">
   | Envelope<"set-css", {
       selector: string;
       scope: StyleScope;
@@ -426,6 +432,13 @@ export function isSelectedElement(value: unknown): value is SelectedElement {
 
   for (const key of Object.keys(style)) {
     if (!isString(style[key], 2_000)) return false;
+  }
+
+  if (value.motion !== undefined) {
+    if (!isRecord(value.motion)) return false;
+    for (const mKey of Object.keys(value.motion)) {
+      if (!isString(value.motion[mKey], 200)) return false;
+    }
   }
   return true;
 }

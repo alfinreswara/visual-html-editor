@@ -1,4 +1,8 @@
 import JSZip from "jszip";
+import {
+  normalizeImportedProjectFiles,
+  unwrapSingleRootDirectory,
+} from "@/lib/uncage-normalize";
 export type ProjectFileKind = "text" | "binary";
 
 export interface ProjectFile {
@@ -81,12 +85,13 @@ const MIME_TYPES: Record<string, string> = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
   pdf: "application/pdf",
+  wasm: "application/wasm",
 };
 
 const IGNORED_BASENAMES = new Set([".DS_Store", "Thumbs.db"]);
 
-export const MAX_PROJECT_FILES = 500;
-export const MAX_PROJECT_TOTAL_BYTES = 40 * 1024 * 1024;
+export const MAX_PROJECT_FILES = 1000;
+export const MAX_PROJECT_TOTAL_BYTES = 80 * 1024 * 1024;
 
 export function fileExtension(path: string): string {
   const name = path.split("/").pop() ?? "";
@@ -420,9 +425,23 @@ export interface BackupMetadata {
 
 export interface ZipImportResult {
   files: ProjectFiles;
+  rawFiles?: ProjectFiles;
   entry: string;
   totalBytes: number;
   backupMetadata?: BackupMetadata;
+}
+
+const IGNORED_RUNNER_META_FILES = new Set(["package.json", "asset-map.json"]);
+
+function buildRawRunnerFiles(unwrapped: ProjectFiles): ProjectFiles {
+  const result: ProjectFiles = {};
+  for (const [path, file] of Object.entries(unwrapped)) {
+    if (IGNORED_RUNNER_META_FILES.has(path.toLowerCase())) {
+      continue;
+    }
+    result[path] = file;
+  }
+  return result;
 }
 
 export async function importProjectZip(file: File): Promise<ZipImportResult> {
@@ -455,7 +474,7 @@ export async function importProjectZip(file: File): Promise<ZipImportResult> {
     if (typeof uncompressedSize === "number") {
       totalBytes += uncompressedSize;
       if (totalBytes > MAX_PROJECT_TOTAL_BYTES) {
-        throw new Error("Ukuran isi ZIP terlalu besar. Maksimal 40 MB.");
+        throw new Error("Ukuran isi ZIP terlalu besar. Maksimal 80 MB.");
       }
     }
 
@@ -468,10 +487,19 @@ export async function importProjectZip(file: File): Promise<ZipImportResult> {
     }
   }
 
-  const entry = findEntryHtml(files);
+  const unwrappedRaw = unwrapSingleRootDirectory(files);
+  const rawFiles = buildRawRunnerFiles(unwrappedRaw);
+  const normalized = normalizeImportedProjectFiles(files, resolveProjectReference);
+  const entry = findEntryHtml(normalized.files);
   if (!entry) {
     throw new Error("ZIP harus berisi setidaknya satu file HTML.");
   }
 
-  return { files, entry, totalBytes, backupMetadata };
+  return {
+    files: normalized.files,
+    rawFiles,
+    entry,
+    totalBytes,
+    backupMetadata,
+  };
 }

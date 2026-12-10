@@ -1,5 +1,10 @@
 import { BRIDGE_SCRIPT } from "@/lib/bridge";
 import {
+  MOTION_BASE_CSS,
+  MOTION_RUNTIME_SCRIPT,
+  type ElementMotion,
+} from "@/lib/motion-runtime";
+import {
   CSS_PROPERTIES,
   STYLE_KEYS,
   type ElementStyle,
@@ -37,11 +42,39 @@ function assignIds(doc: Document): void {
 }
 
 function stripEditorArtifacts(doc: Document): void {
+  doc.documentElement.removeAttribute("data-ve-mode");
   doc.querySelectorAll(
-    "[data-ve-bridge], [data-ve-ui], #__ve_bridge__, #__ve_label, #__ve_toolbar, #__ve_context_menu, #__ve_drop_indicator, #__ve_drop_badge, #__ve_resize_box, #__ve_size_badge, #__ve_rich_text_toolbar",
+    "[data-ve-bridge], [data-ve-ui], #__ve_motion_css__, #__ve_motion_js__, #__ve_bridge__, #__ve_label, #__ve_toolbar, #__ve_context_menu, #__ve_drop_indicator, #__ve_drop_badge, #__ve_resize_box, #__ve_size_badge, #__ve_rich_text_toolbar",
   ).forEach((element) => element.remove());
 
+  doc.querySelectorAll(".ve-motion-replaying").forEach((element) => {
+    element.classList.remove("ve-motion-replaying");
+    if (!element.getAttribute("class")?.trim()) {
+      element.removeAttribute("class");
+    }
+  });
+
+  doc
+    .querySelectorAll(
+      "[data-motion-state], [data-ve-dd-open], [data-ve-nav-open]",
+    )
+    .forEach((element) => {
+      element.removeAttribute("data-motion-state");
+      element.removeAttribute("data-ve-dd-open");
+      element.removeAttribute("data-ve-nav-open");
+    });
+
   doc.querySelectorAll("*").forEach((element) => {
+    const styleAttr = element.getAttribute("style");
+    if (styleAttr && styleAttr.includes("--ve-motion")) {
+      const elStyle = (element as HTMLElement).style;
+      elStyle.removeProperty("--ve-motion-duration");
+      elStyle.removeProperty("--ve-motion-delay");
+      elStyle.removeProperty("--ve-motion-easing");
+      if (!element.getAttribute("style")?.trim()) {
+        element.removeAttribute("style");
+      }
+    }
     const attributes = Array.from(element.attributes);
     for (const attribute of attributes) {
       if (attribute.name.startsWith("data-ve-")) {
@@ -103,14 +136,34 @@ export function buildPreviewDocument(
     if (directive === "content-security-policy") meta.remove();
   });
 
+  const motionCss = doc.createElement("style");
+  motionCss.id = "__ve_motion_css__";
+  motionCss.setAttribute("data-ve-bridge", "");
+  motionCss.textContent = MOTION_BASE_CSS;
+  (doc.head || doc.body).appendChild(motionCss);
+
   const script = doc.createElement("script");
   script.id = "__ve_bridge__";
   script.setAttribute("data-ve-bridge", "");
   const sessionTokenJson = JSON.stringify(options?.sessionToken || "");
   const parentOriginJson = JSON.stringify(options?.parentOrigin || "*");
-  script.textContent = `window.__KANVAS_SESSION_TOKEN__ = ${sessionTokenJson};\nwindow.__KANVAS_PARENT_ORIGIN__ = ${parentOriginJson};\n${BRIDGE_SCRIPT}`;
+  script.textContent = `window.__KANVAS_SESSION_TOKEN__ = ${sessionTokenJson};\nwindow.__KANVAS_PARENT_ORIGIN__ = ${parentOriginJson};\n${BRIDGE_SCRIPT}\n${MOTION_RUNTIME_SCRIPT}`;
   doc.body.appendChild(script);
 
+  return serialize(doc);
+}
+
+export function injectStandaloneMotionRuntime(html: string): string {
+  const doc = parse(html);
+  const motionCss = doc.createElement("style");
+  motionCss.id = "__ve_motion_css__";
+  motionCss.textContent = MOTION_BASE_CSS;
+  (doc.head || doc.body).appendChild(motionCss);
+
+  const motionJs = doc.createElement("script");
+  motionJs.id = "__ve_motion_js__";
+  motionJs.textContent = MOTION_RUNTIME_SCRIPT;
+  doc.body.appendChild(motionJs);
   return serialize(doc);
 }
 
@@ -157,6 +210,40 @@ export function clearElementInlineStyles(
     const style = (element as HTMLElement).style;
     for (const key of keys) {
       style.removeProperty(CSS_PROPERTIES[key]);
+    }
+  });
+}
+
+export function updateElementMotion(
+  html: string,
+  id: string,
+  motion: Partial<ElementMotion>,
+): string | null {
+  return updateElementSource(html, id, (element) => {
+    const attrMap: Array<[keyof ElementMotion, string]> = [
+      ["preset", "data-motion"],
+      ["duration", "data-motion-duration"],
+      ["delay", "data-motion-delay"],
+      ["easing", "data-motion-easing"],
+      ["trigger", "data-motion-trigger"],
+    ];
+
+    if (motion.preset !== undefined && !motion.preset.trim()) {
+      for (const [, attr] of attrMap) {
+        element.removeAttribute(attr);
+      }
+      return;
+    }
+
+    for (const [key, attr] of attrMap) {
+      const value = motion[key];
+      if (value === undefined) continue;
+      const cleaned = value.trim();
+      if (cleaned) {
+        element.setAttribute(attr, cleaned);
+      } else {
+        element.removeAttribute(attr);
+      }
     }
   });
 }

@@ -324,8 +324,12 @@ export function validateHtml(
     const ariaLabel = a.getAttribute("aria-label")?.trim();
     const hasAria = Boolean(ariaLabel || a.getAttribute("aria-labelledby"));
 
-    // Check if link has no destination
-    if (!href || href.trim() === "" || href.trim() === "#") {
+    const isInteractiveWidgetTrigger = a.matches(
+      ".w-dropdown-toggle, .w-tab-link, .w-slider-arrow-left, .w-slider-arrow-right, .w-nav-button, .menu-open-button, .menu-close-button",
+    );
+
+    // Check if link has no destination (skip JS/widget triggers)
+    if (!isInteractiveWidgetTrigger && (!href || href.trim() === "" || href.trim() === "#")) {
       emptyLinksCount++;
       issues.push({
         id: `${filePath}-empty-href-${idx}`,

@@ -6,5 +6,11 @@ export default async function EditorPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  return <EditorShell projectId={id} />;
+  const configuredPreviewOrigin = process.env.PREVIEW_ORIGIN || "";
+  return (
+    <EditorShell
+      projectId={id}
+      configuredPreviewOrigin={configuredPreviewOrigin}
+    />
+  );
 }
