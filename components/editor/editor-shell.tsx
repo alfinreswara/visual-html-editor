@@ -128,6 +128,7 @@ import {
   type ProjectVersion,
 } from "@/lib/projects";
 import { createProjectZip, createProjectBackupZip } from "@/lib/project-export";
+import { syncEditsToRawHtml } from "@/lib/uncage-normalize";
 import { writeGlobalThemeToProject, type GlobalTheme } from "@/lib/style-files";
 import {
   getUserSavedSections,
@@ -269,6 +270,7 @@ export default function EditorShell({
   const [frameReady, setFrameReady] = useState(false);
   const [selection, setSelection] = useState<SelectedElement | null>(null);
   const [mode, setMode] = useState<EditorMode>("editing");
+  const [viewingViaRunner, setViewingViaRunner] = useState(false);
   const [view, setView] = useState<ViewMode>("preview");
   const [runStatus, setRunStatus] = useState<RunStatus>("idle");
   const [runErrorMessage, setRunErrorMessage] = useState("");
@@ -347,6 +349,8 @@ export default function EditorShell({
   const activeCodePathRef = useRef("");
   const selectionRef = useRef<SelectedElement | null>(null);
   const modeRef = useRef<EditorMode>("editing");
+  const viewingViaRunnerRef = useRef(false);
+  const runBootTimerRef = useRef<number | null>(null);
   const viewRef = useRef<ViewMode>("preview");
   const baseProjectRef = useRef<Project | null>(null);
   const lastSavedRef = useRef<LastSaved | null>(null);
@@ -380,6 +384,21 @@ export default function EditorShell({
     modeRef.current = next;
     setMode(next);
   }, []);
+
+  const updateViewingViaRunner = useCallback((next: boolean) => {
+    viewingViaRunnerRef.current = next;
+    setViewingViaRunner(next);
+  }, []);
+
+  const hasExecutableModuleRuntime = useCallback(
+    (files: ProjectFiles, htmlPath: string): boolean => {
+      if (projectUsesModuleScripts(files, htmlPath)) return true;
+      const raw = rawFilesRef.current;
+      if (raw && projectUsesModuleScripts(raw, htmlPath)) return true;
+      return false;
+    },
+    [],
+  );
 
   const updateRunStatus = useCallback((next: RunStatus) => {
     runStatusRef.current = next;
@@ -482,8 +501,21 @@ export default function EditorShell({
       const updatedRaw: ProjectFiles = { ...currentRaw };
       for (const [path, file] of Object.entries(nextFiles)) {
         if (prevFiles[path] !== file) {
-          updatedRaw[path] = file;
-          changed = true;
+          const existingRaw = updatedRaw[path];
+          if (
+            isHtmlPath(path) &&
+            file.kind === "text" &&
+            existingRaw?.kind === "text"
+          ) {
+            const synced = syncEditsToRawHtml(existingRaw.content, file.content);
+            if (synced !== existingRaw.content) {
+              updatedRaw[path] = { ...existingRaw, content: synced };
+              changed = true;
+            }
+          } else {
+            updatedRaw[path] = file;
+            changed = true;
+          }
         }
       }
       for (const path of Object.keys(prevFiles)) {
@@ -515,7 +547,15 @@ export default function EditorShell({
     }
   }, []);
 
+  const clearRunBootTimer = useCallback(() => {
+    if (runBootTimerRef.current !== null) {
+      window.clearTimeout(runBootTimerRef.current);
+      runBootTimerRef.current = null;
+    }
+  }, []);
+
   const cleanupRunSession = useCallback(async () => {
+    clearRunBootTimer();
     const session = runSessionRef.current;
     if (!session) return;
     const frameWindow = runIframeRef.current?.contentWindow;
@@ -651,6 +691,29 @@ export default function EditorShell({
         return;
       }
 
+      // Verifikasi server preview terisolasi dapat dijangkau sebelum memuat iframe
+      try {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 2500);
+        const healthRes = await fetch(`${validation.origin}/healthz`, {
+          mode: "cors",
+          signal: controller.signal,
+        });
+        window.clearTimeout(timeoutId);
+        if (!healthRes.ok) {
+          throw new Error(`HTTP ${healthRes.status}`);
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        const msg = `Server preview terisolasi (${validation.origin}) tidak dapat dijangkau. Jalankan aplikasi dengan "npm run dev" atau jalankan "npm run preview:server" di terminal terpisah.`;
+        setRunFrameUrl(null);
+        setRunErrorMessage(msg);
+        updateRunStatus("error");
+        toast(msg, "error");
+        return;
+      }
+      if (!mountedRef.current) return;
+
       const sessionId =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? crypto.randomUUID()
@@ -675,10 +738,21 @@ export default function EditorShell({
       setRunConsoleErrors([]);
       setRunNetworkEvents([]);
       updateRunStatus("booting");
+      clearRunBootTimer();
+      runBootTimerRef.current = window.setTimeout(() => {
+        if (!mountedRef.current) return;
+        const cur = runSessionRef.current;
+        if (cur && cur.sessionId === sessionId && runStatusRef.current === "booting") {
+          const msg = `Preview runner (${validation.origin}) tidak merespons. Pastikan server preview aktif dan browser mengizinkan Service Worker.`;
+          setRunErrorMessage(msg);
+          updateRunStatus("error");
+          toast(msg, "error");
+        }
+      }, 8000);
       setRunFrameUrl(`${validation.origin}/runner.html`);
       setRunKey((k) => k + 1);
     },
-    [cleanupRunSession, toast, updateRunStatus],
+    [cleanupRunSession, clearRunBootTimer, toast, updateRunStatus],
   );
 
   const pushFiles = useCallback(
@@ -745,7 +819,10 @@ export default function EditorShell({
       updateView("preview");
       applySelection(null);
 
-      if (modeRef.current === "running") {
+      if (
+        modeRef.current === "running" ||
+        (modeRef.current === "viewing" && viewingViaRunnerRef.current)
+      ) {
         const session = runSessionRef.current;
         if (
           session &&
@@ -844,6 +921,7 @@ export default function EditorShell({
         };
         selectionRef.current = null;
         modeRef.current = "editing";
+        viewingViaRunnerRef.current = false;
         viewRef.current = "preview";
 
         setName(project.name);
@@ -851,6 +929,7 @@ export default function EditorShell({
         setActiveCodePath(activePath);
         setSelection(null);
         setMode("editing");
+        setViewingViaRunner(false);
         setView("preview");
         setDevice("desktop");
         setSaveState("saved");
@@ -1050,6 +1129,28 @@ export default function EditorShell({
       if (event.origin !== session.previewOrigin) return;
       if (event.source !== runWindow) return;
 
+      // Tangani runner-error sebelum session-init (mis. Service Worker gagal daftar)
+      if (
+        !session.initSent &&
+        event.data &&
+        typeof event.data === "object" &&
+        (event.data as { channel?: unknown }).channel === RUNNER_CHANNEL &&
+        (event.data as { type?: unknown }).type === "runner-error"
+      ) {
+        const msgPayload = (event.data as { payload?: { message?: unknown } }).payload;
+        const msg =
+          msgPayload && typeof msgPayload.message === "string"
+            ? msgPayload.message
+            : "Preview runner gagal dijalankan.";
+        clearRunBootTimer();
+        if (mountedRef.current) {
+          setRunErrorMessage(msg);
+          updateRunStatus("error");
+          toast(msg, "error");
+        }
+        return;
+      }
+
       const message = parseRunnerToEditorMessage(
         event.data,
         session.sessionToken,
@@ -1057,6 +1158,7 @@ export default function EditorShell({
       if (!message) return;
 
       if (message.type === "runner-boot") {
+        clearRunBootTimer();
         sendRunnerSessionInit();
         return;
       }
@@ -1069,6 +1171,7 @@ export default function EditorShell({
 
       if (message.type === "runner-ready") {
         if (message.payload.sessionId !== session.sessionId) return;
+        clearRunBootTimer();
         if (mountedRef.current) {
           updateRunStatus("ready");
         }
@@ -1076,6 +1179,7 @@ export default function EditorShell({
       }
 
       if (message.type === "runner-error") {
+        clearRunBootTimer();
         if (mountedRef.current) {
           setRunErrorMessage(message.payload.message);
           updateRunStatus("error");
@@ -1283,10 +1387,15 @@ export default function EditorShell({
     const nextProject = buildProjectFromSnapshot(snapshot, currentName);
     if (!nextProject) return;
 
+    if (base.storage === "indexeddb") {
+      void persistProject();
+      return;
+    }
+
     try {
       // Jalur sinkron ini cukup untuk project kecil dan penting saat pagehide.
       saveProject(nextProject);
-      baseProjectRef.current = nextProject;
+      baseProjectRef.current = { ...nextProject, storage: "local" };
       lastSavedRef.current = { present: snapshot, name: currentName };
     } catch {
       void persistProject();
@@ -2191,39 +2300,77 @@ export default function EditorShell({
   function handleModeChange(nextMode: EditorMode) {
     if (nextMode === modeRef.current) return;
     const prevMode = modeRef.current;
+    const wasViewingViaRunner = viewingViaRunnerRef.current;
+    const wasUsingRunner =
+      prevMode === "running" ||
+      (prevMode === "viewing" && wasViewingViaRunner);
 
     if (nextMode === "running") {
       applySelection(null);
       updateMode("running");
+      updateViewingViaRunner(false);
       if (viewRef.current === "code") {
         updateView("preview");
       }
       if (previewHttpUrl) {
         setPreviewHttpUrl(null);
       }
+      if (
+        prevMode === "viewing" &&
+        wasViewingViaRunner &&
+        runSessionRef.current &&
+        !runFilesDirtyRef.current &&
+        runStatusRef.current === "ready"
+      ) {
+        return;
+      }
       void startRunSession(historyRef.current.present.activePath);
       return;
     }
 
+    if (nextMode === "viewing") {
+      applySelection(null);
+      const present = historyRef.current.present;
+      const needsRunner = hasExecutableModuleRuntime(
+        present.files,
+        present.activePath,
+      );
+      if (needsRunner) {
+        updateMode("viewing");
+        updateViewingViaRunner(true);
+        if (viewRef.current === "code") {
+          updateView("preview");
+        }
+        if (previewHttpUrl) {
+          setPreviewHttpUrl(null);
+        }
+        if (
+          prevMode === "running" &&
+          runSessionRef.current &&
+          !runFilesDirtyRef.current &&
+          runStatusRef.current === "ready"
+        ) {
+          return;
+        }
+        void startRunSession(present.activePath);
+        return;
+      }
+    }
+
     const finishSwitch = () => {
       if (!mountedRef.current) return;
+      updateViewingViaRunner(false);
       updateMode(nextMode);
       const present = historyRef.current.present;
       if (nextMode === "viewing") {
         applySelection(null);
-        if (projectUsesModuleScripts(present.files, present.activePath)) {
-          toast(
-            "Proyek ini memakai modul JavaScript. Gunakan mode Jalankan untuk mengeksekusi script secara terisolasi di origin terpisah.",
-            "info",
-          );
-        }
       }
       if (previewHttpUrl) {
         setPreviewHttpUrl(null);
         setPreviewKey((current) => current + 1);
         return;
       }
-      if (prevMode === "running") {
+      if (wasUsingRunner) {
         refreshPreview(present.files, present.activePath);
         return;
       }
@@ -2234,7 +2381,7 @@ export default function EditorShell({
       });
     };
 
-    if (prevMode === "running") {
+    if (wasUsingRunner) {
       void cleanupRunSession().then(finishSwitch);
       return;
     }
@@ -2268,7 +2415,10 @@ export default function EditorShell({
       }
     } else {
       const present = historyRef.current.present;
-      if (modeRef.current === "running") {
+      if (
+        modeRef.current === "running" ||
+        (modeRef.current === "viewing" && viewingViaRunnerRef.current)
+      ) {
         if (runFilesDirtyRef.current || !runSessionRef.current) {
           void startRunSession(present.activePath);
         }
@@ -2441,7 +2591,7 @@ export default function EditorShell({
       const base = baseProjectRef.current;
       const result = await createProjectZip(
         nameRef.current,
-        present.files,
+        rawFilesRef.current ?? present.files,
         base?.source,
       );
       const url = URL.createObjectURL(result.blob);
@@ -2864,9 +3014,12 @@ export default function EditorShell({
   }
 
   function handleRefreshPreview() {
-    if (modeRef.current === "running") {
+    if (
+      modeRef.current === "running" ||
+      (modeRef.current === "viewing" && viewingViaRunnerRef.current)
+    ) {
       handleRunReload();
-      toast("Preview Jalankan dimuat ulang.", "info");
+      toast("Preview dimuat ulang.", "info");
       return;
     }
     setPreviewKey((k) => k + 1);
@@ -3707,7 +3860,7 @@ export default function EditorShell({
 
                 {/* Iframe Preview Container */}
                 <div className="relative min-h-0 flex-1 overflow-hidden rounded-b-xl border border-white/[0.09] bg-white shadow-[0_20px_80px_rgba(0,0,0,0.5)]">
-                  {mode === "running" ? (
+                  {mode === "running" || (mode === "viewing" && viewingViaRunner) ? (
                     runStatus === "error" || !runFrameUrl ? (
                       <div
                         data-testid="run-mode-error"
@@ -3715,12 +3868,39 @@ export default function EditorShell({
                       >
                         <ShieldAlert className="mb-3 size-8 text-red-400" />
                         <h3 className="text-sm font-semibold text-white">
-                          Mode Jalankan Tidak Dapat Dimulai
+                          {mode === "running"
+                            ? "Mode Jalankan Tidak Dapat Dimulai"
+                            : "Preview Animasi Terisolasi Tidak Dapat Dimulai"}
                         </h3>
                         <p className="mt-1.5 max-w-md text-xs leading-5 text-zinc-400">
                           {runErrorMessage ||
                             "Menyiapkan lingkungan preview terisolasi..."}
                         </p>
+                        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void startRunSession(historyRef.current.present.activePath)
+                            }
+                            className="flex h-7 items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-3 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/25"
+                          >
+                            <RotateCw className="size-3" />
+                            <span>Coba Lagi</span>
+                          </button>
+                          {mode === "viewing" ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateViewingViaRunner(false);
+                                const present = historyRef.current.present;
+                                refreshPreview(present.files, present.activePath);
+                              }}
+                              className="flex h-7 items-center gap-1.5 rounded-md border border-white/15 bg-white/5 px-3 text-[11px] font-medium text-zinc-200 transition hover:bg-white/10"
+                            >
+                              <span>Gunakan Pratinjau Statis</span>
+                            </button>
+                          ) : null}
+                        </div>
                       </div>
                     ) : (
                       (() => {

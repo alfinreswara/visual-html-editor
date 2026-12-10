@@ -146,6 +146,7 @@ function buildMonitorScriptSource() {
         if (rawUrl && !/^data:|^blob:/i.test(rawUrl)) {
           try {
             var parsed = new URL(rawUrl, window.location.href);
+            var tag = String(target.tagName || "resource").toLowerCase();
             // External requests are already reported by the Service Worker.
             if (parsed.origin === window.location.origin) {
               postToEditor("network-event", {
@@ -153,7 +154,15 @@ function buildMonitorScriptSource() {
                 url: parsed.href,
                 domain: parsed.hostname,
                 origin: parsed.origin,
-                resourceType: String(target.tagName || "resource").toLowerCase(),
+                resourceType: tag,
+                timestamp: Date.now(),
+              });
+            }
+            if (tag === "script" || tag === "link") {
+              postToEditor("console-error", {
+                level: "error",
+                message: ("Gagal memuat " + tag + ": " + parsed.pathname).slice(0, 8000),
+                source: parsed.href,
                 timestamp: Date.now(),
               });
             }
@@ -191,6 +200,29 @@ function buildMonitorScriptSource() {
     });
   }
 
+  var origPushState = history.pushState;
+  var origReplaceState = history.replaceState;
+
+  if (cfg.isSpaRouter && SESSION_ID) {
+    try {
+      var prefix = "/p/" + SESSION_ID + "/";
+      if (window.location.pathname.indexOf(prefix) === 0) {
+        var sub = window.location.pathname.slice(prefix.length);
+        var spaPath = "/";
+        if (sub && sub !== "index.html" && sub !== "index.htm") {
+          spaPath = "/" + sub.replace(/(?:^|\/)index\.html?$/i, "");
+          if (!spaPath) spaPath = "/";
+        }
+        origReplaceState.call(
+          history,
+          history.state,
+          "",
+          spaPath + window.location.search + window.location.hash
+        );
+      }
+    } catch (_) {}
+  }
+
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", notifyPageLoaded, { once: true });
   } else {
@@ -200,13 +232,11 @@ function buildMonitorScriptSource() {
   window.addEventListener("popstate", notifyPageLoaded);
 
   try {
-    var origPushState = history.pushState;
     history.pushState = function () {
       var res = origPushState.apply(history, arguments);
       notifyPageLoaded();
       return res;
     };
-    var origReplaceState = history.replaceState;
     history.replaceState = function () {
       var res = origReplaceState.apply(history, arguments);
       notifyPageLoaded();
@@ -578,22 +608,112 @@ function encodePathSegments(cleanPath) {
     .join("/");
 }
 
-async function resolveSessionForClient(clientId) {
-  if (!clientId) return null;
-  if (clientToSession.has(clientId)) {
-    return clientToSession.get(clientId);
+function resolveMimeForPath(path, providedMime) {
+  const cleanProvided = String(providedMime || "").trim();
+  const extMatch = /\\.([a-z0-9]+)$/i.exec(String(path || "").split("/").pop() || "");
+  const ext = extMatch ? extMatch[1].toLowerCase() : "";
+  const MIME_BY_EXT = {
+    html: "text/html; charset=utf-8",
+    htm: "text/html; charset=utf-8",
+    css: "text/css; charset=utf-8",
+    js: "text/javascript; charset=utf-8",
+    mjs: "text/javascript; charset=utf-8",
+    cjs: "text/javascript; charset=utf-8",
+    jsx: "text/javascript; charset=utf-8",
+    json: "application/json; charset=utf-8",
+    map: "application/json; charset=utf-8",
+    webmanifest: "application/manifest+json; charset=utf-8",
+    svg: "image/svg+xml; charset=utf-8",
+    txt: "text/plain; charset=utf-8",
+    xml: "application/xml; charset=utf-8",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    avif: "image/avif",
+    ico: "image/x-icon",
+    woff: "font/woff",
+    woff2: "font/woff2",
+    ttf: "font/ttf",
+    otf: "font/otf",
+    mp4: "video/mp4",
+    webm: "video/webm",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    wasm: "application/wasm",
+  };
+  if (ext && MIME_BY_EXT[ext]) {
+    return MIME_BY_EXT[ext];
   }
+  if (!ext) {
+    if (/(?:^|\\/)assets\\/js\\/[^/]+$/i.test(path)) {
+      return "text/javascript; charset=utf-8";
+    }
+    if (/(?:^|\\/)assets\\/css\\/[^/]+$/i.test(path)) {
+      return "text/css; charset=utf-8";
+    }
+  }
+  if (cleanProvided && cleanProvided !== "application/octet-stream") {
+    return cleanProvided;
+  }
+  return "application/octet-stream";
+}
+
+async function getLatestSessionId() {
+  let latest = null;
+  let latestTs = -1;
+  for (const [sid, meta] of sessions.entries()) {
+    const ts = typeof meta.createdAt === "number" ? meta.createdAt : 0;
+    if (ts >= latestTs) {
+      latestTs = ts;
+      latest = sid;
+    }
+  }
+  if (latest) return latest;
   try {
-    const client = await self.clients.get(clientId);
-    if (client && client.url) {
-      const m = new URL(client.url).pathname.match(/^\\/p\\/([^/]+)\\//);
-      if (m) {
-        clientToSession.set(clientId, m[1]);
-        return m[1];
+    const db = await openMetaDb();
+    const all = await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => { db.close(); resolve(Array.isArray(req.result) ? req.result : []); };
+      req.onerror = () => { db.close(); resolve([]); };
+    });
+    for (const meta of all) {
+      if (meta && meta.sessionId) {
+        sessions.set(meta.sessionId, meta);
+        const ts = typeof meta.createdAt === "number" ? meta.createdAt : 0;
+        if (ts >= latestTs) {
+          latestTs = ts;
+          latest = meta.sessionId;
+        }
       }
     }
   } catch (_) {}
-  return null;
+  return latest;
+}
+
+async function resolveSessionForClient(clientId) {
+  if (clientId && clientToSession.has(clientId)) {
+    return clientToSession.get(clientId);
+  }
+  if (clientId) {
+    try {
+      const client = await self.clients.get(clientId);
+      if (client && client.url) {
+        const m = new URL(client.url).pathname.match(/^\\/p\\/([^/]+)\\//);
+        if (m) {
+          clientToSession.set(clientId, m[1]);
+          return m[1];
+        }
+      }
+    } catch (_) {}
+  }
+  const fallbackSid = await getLatestSessionId();
+  if (fallbackSid && clientId) {
+    clientToSession.set(clientId, fallbackSid);
+  }
+  return fallbackSid;
 }
 
 async function lookupProjectFile(cache, sessionId, cleanPath, endsWithSlash) {
@@ -645,11 +765,13 @@ function parseRangeHeader(rangeHeader, totalBytes) {
 }
 
 function injectMonitorIntoHtml(html, meta, projectPath) {
+  const isSpaRouter = /data-framer-hydrate-v2|data-uncage-runtime|data-framer-bundle/i.test(html);
   const cfg = {
     sessionId: meta ? meta.sessionId : "",
     sessionToken: meta ? meta.sessionToken : "",
     editorOrigin: meta ? meta.editorOrigin : "",
     projectPath: projectPath || "index.html",
+    isSpaRouter: isSpaRouter,
   };
   const cfgLiteral = JSON.stringify(cfg).replace(/</g, "\\\\u003c");
   const tag =
@@ -863,7 +985,10 @@ async function handleFetch(event, req, url) {
   }
 
   const cachedRes = found.response;
-  const contentType = cachedRes.headers.get("Content-Type") || "application/octet-stream";
+  const contentType = resolveMimeForPath(
+    found.path,
+    cachedRes.headers.get("Content-Type") || "application/octet-stream"
+  );
 
   // Range request support (video / audio streaming)
   const rangeHeader = req.headers.get("range");
@@ -915,6 +1040,7 @@ async function handleFetch(event, req, url) {
   }
 
   const headers = new Headers(cachedRes.headers);
+  headers.set("Content-Type", contentType);
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("Accept-Ranges", "bytes");
@@ -1078,6 +1204,50 @@ function buildRunnerHtmlSource() {
         return Boolean(reg);
       })();
 
+      function resolveMimeForPath(path, providedMime) {
+        var cleanProvided = String(providedMime || "").trim();
+        var extMatch = /\\.([a-z0-9]+)$/i.exec(String(path || "").split("/").pop() || "");
+        var ext = extMatch ? extMatch[1].toLowerCase() : "";
+        var MIME_BY_EXT = {
+          html: "text/html; charset=utf-8",
+          htm: "text/html; charset=utf-8",
+          css: "text/css; charset=utf-8",
+          js: "text/javascript; charset=utf-8",
+          mjs: "text/javascript; charset=utf-8",
+          cjs: "text/javascript; charset=utf-8",
+          jsx: "text/javascript; charset=utf-8",
+          json: "application/json; charset=utf-8",
+          map: "application/json; charset=utf-8",
+          webmanifest: "application/manifest+json; charset=utf-8",
+          svg: "image/svg+xml; charset=utf-8",
+          txt: "text/plain; charset=utf-8",
+          xml: "application/xml; charset=utf-8",
+          png: "image/png",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          gif: "image/gif",
+          webp: "image/webp",
+          avif: "image/avif",
+          ico: "image/x-icon",
+          woff: "font/woff",
+          woff2: "font/woff2",
+          ttf: "font/ttf",
+          otf: "font/otf",
+          mp4: "video/mp4",
+          webm: "video/webm",
+          mp3: "audio/mpeg",
+          wav: "audio/wav",
+          wasm: "application/wasm"
+        };
+        if (ext && MIME_BY_EXT[ext]) return MIME_BY_EXT[ext];
+        if (!ext) {
+          if (/(?:^|\\/)assets\\/js\\/[^/]+$/i.test(path)) return "text/javascript; charset=utf-8";
+          if (/(?:^|\\/)assets\\/css\\/[^/]+$/i.test(path)) return "text/css; charset=utf-8";
+        }
+        if (cleanProvided && cleanProvided !== "application/octet-stream") return cleanProvided;
+        return "application/octet-stream";
+      }
+
       swReadyPromise.then(function (ok) {
         if (!ok) return;
         ALLOWED_ORIGINS.forEach(function (origin) {
@@ -1086,7 +1256,16 @@ function buildRunnerHtmlSource() {
           } catch (_) {}
         });
       }).catch(function (err) {
-        setStatus("Gagal mendaftarkan Service Worker preview: " + (err && err.message ? err.message : String(err)));
+        var msg = "Gagal mendaftarkan Service Worker preview: " + (err && err.message ? err.message : String(err));
+        setStatus(msg);
+        ALLOWED_ORIGINS.forEach(function (origin) {
+          try {
+            window.parent.postMessage(
+              { channel: CHANNEL, type: "runner-error", payload: { message: msg } },
+              origin
+            );
+          } catch (_) {}
+        });
       });
 
       var queue = Promise.resolve();
@@ -1143,7 +1322,7 @@ function buildRunnerHtmlSource() {
               var res = new Response(body, {
                 status: 200,
                 headers: {
-                  "Content-Type": f.mime || "application/octet-stream",
+                  "Content-Type": resolveMimeForPath(f.path, f.mime),
                   "Accept-Ranges": "bytes",
                 },
               });
@@ -1197,22 +1376,46 @@ const RUNNER_HTML = buildRunnerHtmlSource();
 const server = http.createServer((req, res) => {
   const method = (req.method || "GET").toUpperCase();
   const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+  const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+  const corsOrigin = ALLOWED_EDITOR_ORIGINS.includes(reqOrigin) ? reqOrigin : "";
+
+  if (url.pathname === "/healthz") {
+    const corsHeaders = corsOrigin
+      ? {
+          "Access-Control-Allow-Origin": corsOrigin,
+          "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+          Vary: "Origin",
+        }
+      : {};
+    if (method === "OPTIONS") {
+      res.writeHead(204, buildSecurityHeaders(corsHeaders));
+      res.end();
+      return;
+    }
+    if (method === "GET" || method === "HEAD") {
+      res.writeHead(
+        200,
+        buildSecurityHeaders({
+          "Content-Type": "application/json;charset=utf-8",
+          ...corsHeaders,
+        }),
+      );
+      res.end(
+        method === "HEAD"
+          ? undefined
+          : JSON.stringify({
+              ok: true,
+              port: PREVIEW_PORT,
+              allowedEditorOrigins: ALLOWED_EDITOR_ORIGINS,
+            }),
+      );
+      return;
+    }
+  }
 
   if (method !== "GET" && method !== "HEAD") {
     res.writeHead(405, buildSecurityHeaders({ "Content-Type": "text/plain;charset=utf-8" }));
     res.end("Method Not Allowed");
-    return;
-  }
-
-  if (url.pathname === "/healthz") {
-    res.writeHead(200, buildSecurityHeaders({ "Content-Type": "application/json;charset=utf-8" }));
-    res.end(
-      JSON.stringify({
-        ok: true,
-        port: PREVIEW_PORT,
-        allowedEditorOrigins: ALLOWED_EDITOR_ORIGINS,
-      }),
-    );
     return;
   }
 

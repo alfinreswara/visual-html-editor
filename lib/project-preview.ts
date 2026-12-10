@@ -208,7 +208,11 @@ function rewriteHtmlDocument(
     if (!href) return;
 
     if (relTokens.includes("modulepreload")) {
-      element.remove();
+      if (options?.disableModuleScripts) {
+        element.remove();
+      } else {
+        rewriteAttribute(element, "href", htmlPath, files);
+      }
       return;
     }
 
@@ -316,7 +320,8 @@ export function projectUsesModuleScripts(
   if (!html) return false;
   return (
     /<script[^>]*\btype\s*=\s*["']?module["']?/i.test(html) ||
-    /<script[^>]*\bdata-uncage-runtime\b/i.test(html)
+    /<script[^>]*\bdata-uncage-runtime\b/i.test(html) ||
+    /<script[^>]*\bdata-framer-bundle\b/i.test(html)
   );
 }
 

@@ -63,7 +63,7 @@ export function unwrapSingleRootDirectory(files: ProjectFiles): ProjectFiles {
   return unwrapped;
 }
 
-function isFramerUncageHtml(html: string): boolean {
+export function isFramerUncageHtml(html: string): boolean {
   return (
     /data-framer-hydrate-v2\b/i.test(html) ||
     /<script[^>]*\bdata-uncage-runtime\b/i.test(html) ||
@@ -427,4 +427,72 @@ export function normalizeImportedProjectFiles(
   }
 
   return { files: nextFiles, normalizedUncageFramer: true };
+}
+
+/**
+ * Synchronizes visual/code edits made on a normalized HTML document back into
+ * the original raw runtime HTML so Framer/Uncage scripts, modulepreloads, and
+ * hydration markers remain intact for Run/Viewing mode and ZIP export.
+ */
+export function syncEditsToRawHtml(rawHtml: string, editedHtml: string): string {
+  if (typeof DOMParser === "undefined" || !rawHtml || !editedHtml) {
+    return editedHtml || rawHtml;
+  }
+  if (!isFramerUncageHtml(rawHtml)) {
+    return editedHtml;
+  }
+
+  const rawDoc = new DOMParser().parseFromString(rawHtml, "text/html");
+  const editedDoc = new DOMParser().parseFromString(editedHtml, "text/html");
+
+  const rawHeadScripts = Array.from(rawDoc.head.querySelectorAll("script")).filter(
+    (el) => shouldStripFramerScript(el),
+  );
+  const rawModulePreloads = Array.from(
+    rawDoc.head.querySelectorAll('link[rel="modulepreload"]'),
+  );
+  const rawBodyScripts = Array.from(rawDoc.body.querySelectorAll("script")).filter(
+    (el) => shouldStripFramerScript(el),
+  );
+
+  // Preserve data-framer-hydrate-v2 attributes keyed by element ID
+  const hydrateAttrs = new Map<string, string>();
+  rawDoc.querySelectorAll("[data-framer-hydrate-v2]").forEach((el) => {
+    const id = el.getAttribute("id");
+    if (id) {
+      hydrateAttrs.set(id, el.getAttribute("data-framer-hydrate-v2") ?? "");
+    }
+  });
+
+  // Sync head: keep edited head's styles/meta/title, then re-attach raw runtime scripts & modulepreloads
+  rawModulePreloads.forEach((link) => {
+    const href = link.getAttribute("href");
+    if (
+      href &&
+      !editedDoc.head.querySelector(`link[rel="modulepreload"][href="${href.replace(/"/g, '\\"')}"]`)
+    ) {
+      editedDoc.head.appendChild(editedDoc.importNode(link, true));
+    }
+  });
+  rawHeadScripts.forEach((script) => {
+    editedDoc.head.appendChild(editedDoc.importNode(script, true));
+  });
+
+  // Sync body: restore hydration attributes and re-attach raw runtime scripts
+  hydrateAttrs.forEach((val, id) => {
+    const target = editedDoc.getElementById(id);
+    if (target && !target.hasAttribute("data-framer-hydrate-v2")) {
+      target.setAttribute("data-framer-hydrate-v2", val);
+    }
+  });
+  rawBodyScripts.forEach((script) => {
+    editedDoc.body.appendChild(editedDoc.importNode(script, true));
+  });
+
+  const doctype = editedDoc.doctype
+    ? new XMLSerializer().serializeToString(editedDoc.doctype)
+    : rawDoc.doctype
+      ? new XMLSerializer().serializeToString(rawDoc.doctype)
+      : "<!DOCTYPE html>";
+  return `${doctype}\n${editedDoc.documentElement.outerHTML}`;
 }

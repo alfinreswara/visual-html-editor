@@ -128,6 +128,7 @@ export function buildPreviewDocument(
   options?: { sessionToken?: string; parentOrigin?: string },
 ): string {
   const doc = docWithIds(html);
+  doc.documentElement.setAttribute("data-ve-mode", "editing");
 
   // CSP milik halaman bisa memblokir bridge inline. Atribut ini hanya
   // dihapus pada dokumen preview, bukan pada HTML sumber.

@@ -100,7 +100,7 @@ export function writeProjects(projects: Project[]): void {
 }
 
 export function saveProject(project: Project): void {
-  const hydrated = hydrateProject(project);
+  const hydrated: Project = { ...hydrateProject(project), storage: "local" };
   const projects = readProjects();
   const index = projects.findIndex((item) => item.id === hydrated.id);
   if (index >= 0) {
@@ -109,6 +109,7 @@ export function saveProject(project: Project): void {
     projects.push(hydrated);
   }
   writeProjects(projects);
+  void deleteProjectRecord(hydrated.id).catch(() => undefined);
 }
 
 function openProjectsDb(): Promise<IDBDatabase | null> {

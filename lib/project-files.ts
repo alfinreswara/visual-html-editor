@@ -101,11 +101,28 @@ export function fileExtension(path: string): string {
 }
 
 export function mimeForPath(path: string): string {
-  return MIME_TYPES[fileExtension(path)] ?? "application/octet-stream";
+  const ext = fileExtension(path);
+  if (ext && MIME_TYPES[ext]) {
+    return MIME_TYPES[ext];
+  }
+  if (!ext) {
+    if (/(?:^|\/)assets\/js\/[^/]+$/i.test(path)) {
+      return "text/javascript;charset=utf-8";
+    }
+    if (/(?:^|\/)assets\/css\/[^/]+$/i.test(path)) {
+      return "text/css;charset=utf-8";
+    }
+  }
+  return "application/octet-stream";
 }
 
 export function isTextExtension(path: string): boolean {
-  return TEXT_EXTENSIONS.has(fileExtension(path));
+  const ext = fileExtension(path);
+  if (TEXT_EXTENSIONS.has(ext)) return true;
+  if (!ext && /(?:^|\/)assets\/(?:js|css)\/[^/]+$/i.test(path)) {
+    return true;
+  }
+  return false;
 }
 
 export function isHtmlPath(path: string): boolean {
