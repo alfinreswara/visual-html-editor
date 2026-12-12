@@ -172,6 +172,7 @@ export async function POST(request: Request) {
       "--out",
       outDir,
       "--block-private",
+      "--with-runtime",
       "--nav-timeout-ms",
       options.crawl ? "15000" : "20000",
     ];

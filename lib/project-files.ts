@@ -450,12 +450,20 @@ export interface ZipImportResult {
 
 const IGNORED_RUNNER_META_FILES = new Set(["package.json", "asset-map.json"]);
 
-function buildRawRunnerFiles(unwrapped: ProjectFiles): ProjectFiles {
+const RUNTIME_OVERLAY_PREFIX = ".kanvas/runtime/";
+
+function buildRawRunnerFiles(
+  unwrapped: ProjectFiles,
+  runtimeOverlay: ProjectFiles = {},
+): ProjectFiles {
   const result: ProjectFiles = {};
   for (const [path, file] of Object.entries(unwrapped)) {
     if (IGNORED_RUNNER_META_FILES.has(path.toLowerCase())) {
       continue;
     }
+    result[path] = file;
+  }
+  for (const [path, file] of Object.entries(runtimeOverlay)) {
     result[path] = file;
   }
   return result;
@@ -464,6 +472,7 @@ function buildRawRunnerFiles(unwrapped: ProjectFiles): ProjectFiles {
 export async function importProjectZip(file: File): Promise<ZipImportResult> {
   const archive = await JSZip.loadAsync(file);
   const files: ProjectFiles = {};
+  const runtimeOverlay: ProjectFiles = {};
   let backupMetadata: BackupMetadata | undefined;
   let totalBytes = 0;
   for (const entry of Object.values(archive.files)) {
@@ -479,7 +488,10 @@ export async function importProjectZip(file: File): Promise<ZipImportResult> {
     if (entry.dir) continue;
     const path = normalizeProjectPath(entry.name);
     if (!path || shouldIgnoreProjectPath(path)) continue;
-    if (Object.keys(files).length >= MAX_PROJECT_FILES) {
+    if (
+      Object.keys(files).length + Object.keys(runtimeOverlay).length >=
+      MAX_PROJECT_FILES
+    ) {
       throw new Error(
         `ZIP memiliki terlalu banyak file. Maksimal ${MAX_PROJECT_FILES} file.`,
       );
@@ -495,17 +507,25 @@ export async function importProjectZip(file: File): Promise<ZipImportResult> {
       }
     }
 
-    if (isTextExtension(path)) {
-      const content = await entry.async("string");
-      files[path] = makeTextFile(content, path);
+    const isRuntimeOverlay = path.startsWith(RUNTIME_OVERLAY_PREFIX);
+    const targetPath = isRuntimeOverlay
+      ? path.slice(RUNTIME_OVERLAY_PREFIX.length)
+      : path;
+    if (!targetPath) continue;
+
+    const projectFile = isTextExtension(targetPath)
+      ? makeTextFile(await entry.async("string"), targetPath)
+      : makeBinaryFile(await entry.async("base64"), targetPath);
+
+    if (isRuntimeOverlay) {
+      runtimeOverlay[targetPath] = projectFile;
     } else {
-      const content = await entry.async("base64");
-      files[path] = makeBinaryFile(content, path);
+      files[targetPath] = projectFile;
     }
   }
 
   const unwrappedRaw = unwrapSingleRootDirectory(files);
-  const rawFiles = buildRawRunnerFiles(unwrappedRaw);
+  const rawFiles = buildRawRunnerFiles(unwrappedRaw, runtimeOverlay);
   const normalized = normalizeImportedProjectFiles(files, resolveProjectReference);
   const entry = findEntryHtml(normalized.files);
   if (!entry) {

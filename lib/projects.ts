@@ -198,6 +198,8 @@ function metadataFor(project: Project, includeHtml: boolean): Project {
     ...project,
     files: {},
     rawFiles: undefined,
+    versions: undefined,
+    savedSections: undefined,
     html: includeHtml ? project.html : "",
     storage: "indexeddb",
     summary: project.summary,
@@ -241,7 +243,35 @@ export async function saveProjectAsync(project: Project): Promise<Project> {
       metadata = metadataFor(hydrated, false);
       if (metadataIndex >= 0) withMetadata[metadataIndex] = metadata;
       else withMetadata[withMetadata.length - 1] = metadata;
-      writeProjects(withMetadata);
+      try {
+        writeProjects(withMetadata);
+      } catch {
+        // Jika localStorage masih penuh karena proyek lama lain, pindahkan
+        // proyek lokal terbesar ke IndexedDB agar metadata tetap tersimpan.
+        const candidates = withMetadata
+          .map((item, idx) => ({
+            idx,
+            item,
+            size: JSON.stringify(item).length,
+          }))
+          .filter(
+            (entry) =>
+              entry.item.id !== hydrated.id && entry.item.storage !== "indexeddb",
+          )
+          .sort((a, b) => b.size - a.size);
+
+        for (const candidate of candidates) {
+          await putProjectRecord(hydrateProject(candidate.item));
+          withMetadata[candidate.idx] = metadataFor(candidate.item, false);
+          try {
+            writeProjects(withMetadata);
+            return metadata;
+          } catch {
+            // Lanjut pindahkan proyek lokal berikutnya bila masih penuh.
+          }
+        }
+        writeProjects(withMetadata);
+      }
     }
 
     return metadata;

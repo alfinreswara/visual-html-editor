@@ -438,24 +438,30 @@ export function syncEditsToRawHtml(rawHtml: string, editedHtml: string): string 
   if (typeof DOMParser === "undefined" || !rawHtml || !editedHtml) {
     return editedHtml || rawHtml;
   }
-  if (!isFramerUncageHtml(rawHtml)) {
+  const hasRawScripts = /<script\b/i.test(rawHtml);
+  if (!isFramerUncageHtml(rawHtml) && !hasRawScripts) {
     return editedHtml;
   }
 
   const rawDoc = new DOMParser().parseFromString(rawHtml, "text/html");
   const editedDoc = new DOMParser().parseFromString(editedHtml, "text/html");
 
-  const rawHeadScripts = Array.from(rawDoc.head.querySelectorAll("script")).filter(
-    (el) => shouldStripFramerScript(el),
-  );
+  const isFramer = isFramerUncageHtml(rawHtml);
+  const keepScript = (el: Element): boolean =>
+    isFramer ? shouldStripFramerScript(el) : true;
+
+  const rawHeadScripts = Array.from(rawDoc.head.querySelectorAll("script")).filter(keepScript);
   const rawModulePreloads = Array.from(
     rawDoc.head.querySelectorAll('link[rel="modulepreload"]'),
   );
-  const rawBodyScripts = Array.from(rawDoc.body.querySelectorAll("script")).filter(
-    (el) => shouldStripFramerScript(el),
-  );
+  const rawBodyScripts = Array.from(rawDoc.body.querySelectorAll("script")).filter(keepScript);
 
-  // Preserve data-framer-hydrate-v2 attributes keyed by element ID
+  // Preserve root data-wf-* attributes (Webflow IX2) and data-framer-hydrate-v2
+  for (const attr of Array.from(rawDoc.documentElement.attributes)) {
+    if (/^data-(?:wf-|framer-)/i.test(attr.name) && !editedDoc.documentElement.hasAttribute(attr.name)) {
+      editedDoc.documentElement.setAttribute(attr.name, attr.value);
+    }
+  }
   const hydrateAttrs = new Map<string, string>();
   rawDoc.querySelectorAll("[data-framer-hydrate-v2]").forEach((el) => {
     const id = el.getAttribute("id");
@@ -475,6 +481,10 @@ export function syncEditsToRawHtml(rawHtml: string, editedHtml: string): string 
     }
   });
   rawHeadScripts.forEach((script) => {
+    const src = script.getAttribute("src");
+    if (src && editedDoc.head.querySelector(`script[src="${src.replace(/"/g, '\\"')}"]`)) {
+      return;
+    }
     editedDoc.head.appendChild(editedDoc.importNode(script, true));
   });
 
@@ -486,6 +496,10 @@ export function syncEditsToRawHtml(rawHtml: string, editedHtml: string): string 
     }
   });
   rawBodyScripts.forEach((script) => {
+    const src = script.getAttribute("src");
+    if (src && editedDoc.body.querySelector(`script[src="${src.replace(/"/g, '\\"')}"]`)) {
+      return;
+    }
     editedDoc.body.appendChild(editedDoc.importNode(script, true));
   });
 

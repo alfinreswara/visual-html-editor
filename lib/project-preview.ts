@@ -326,6 +326,39 @@ export function projectUsesModuleScripts(
 }
 
 /**
+ * Returns true when the HTML document contains executable JavaScript
+ * (ES modules, Framer/Uncage bundles, external <script src>, or inline scripts
+ * excluding non-executable JSON/LD+JSON blocks) that benefit from isolated
+ * HTTP preview execution in Mode Lihat / Mode Jalankan.
+ */
+export function projectHasRuntimeScripts(
+  files: ProjectFiles,
+  htmlPath: string,
+): boolean {
+  if (projectUsesModuleScripts(files, htmlPath)) return true;
+  const html = getTextFile(files, htmlPath);
+  if (!html) return false;
+  const scriptTags = html.match(/<script\b[^>]*>/gi) ?? [];
+  for (const tag of scriptTags) {
+    if (/\bdata-ve-bridge\b|\bid\s*=\s*["']__ve_motion_js__["']/i.test(tag)) {
+      continue;
+    }
+    const typeMatch = tag.match(/\btype\s*=\s*["']?([^"'\s>]+)/i);
+    const type = (typeMatch?.[1] ?? "").toLowerCase();
+    if (
+      type &&
+      type !== "text/javascript" &&
+      type !== "application/javascript" &&
+      type !== "module"
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Builds a self-contained preview document with local stylesheets inlined and
  * referenced project assets encoded as cached data: URLs so preview works inside
  * an opaque-origin sandboxed iframe (`sandbox="allow-scripts"` without `allow-same-origin`).

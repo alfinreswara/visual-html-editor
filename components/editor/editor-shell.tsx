@@ -87,6 +87,7 @@ import {
   updateElementText,
   updateInternalLinks,
   type InsertPosition,
+  injectStandaloneMotionRuntime,
   type NewElementKind,
 } from "@/lib/html";
 import {
@@ -101,7 +102,7 @@ import {
   type StyleKey,
 } from "@/lib/editor-messages";
 import { classSelectorFor, extractRulesForSelector } from "@/lib/css-rules";
-import type { ElementMotion } from "@/lib/motion-runtime";
+import { hasMotionFeatures, type ElementMotion } from "@/lib/motion-runtime";
 import { autoFixHtmlDocument } from "@/lib/quality";
 import { writeStyleRuleToProject } from "@/lib/style-files";
 import {
@@ -140,6 +141,7 @@ import {
 } from "@/lib/saved-sections";
 import {
   buildProjectPreview,
+  projectHasRuntimeScripts,
   projectUsesModuleScripts,
   revokePreviewUrls,
 } from "@/lib/project-preview";
@@ -392,9 +394,9 @@ export default function EditorShell({
 
   const hasExecutableModuleRuntime = useCallback(
     (files: ProjectFiles, htmlPath: string): boolean => {
-      if (projectUsesModuleScripts(files, htmlPath)) return true;
+      if (projectHasRuntimeScripts(files, htmlPath)) return true;
       const raw = rawFilesRef.current;
-      if (raw && projectUsesModuleScripts(raw, htmlPath)) return true;
+      if (raw && projectHasRuntimeScripts(raw, htmlPath)) return true;
       return false;
     },
     [],
@@ -622,7 +624,16 @@ export default function EditorShell({
     let currentChars = 0;
 
     for (const [path, file] of entries) {
-      const size = file.content.length;
+      let content = file.content;
+      if (
+        isHtmlPath(path) &&
+        file.kind === "text" &&
+        hasMotionFeatures(content) &&
+        !content.includes("__kanvasMotionInit")
+      ) {
+        content = injectStandaloneMotionRuntime(content);
+      }
+      const size = content.length;
       if (
         currentBatch.length > 0 &&
         (currentBatch.length >= MAX_BATCH_COUNT ||
@@ -635,7 +646,7 @@ export default function EditorShell({
       currentBatch.push({
         path,
         kind: file.kind,
-        content: file.content,
+        content,
         mime: file.mime,
       });
       currentChars += size;
@@ -2430,23 +2441,7 @@ export default function EditorShell({
 
   function handleRunReload() {
     const present = historyRef.current.present;
-    const session = runSessionRef.current;
-    if (
-      !session ||
-      runFilesDirtyRef.current ||
-      runStatusRef.current !== "ready"
-    ) {
-      void startRunSession(present.activePath);
-      return;
-    }
-    setRunConsoleErrors([]);
-    setRunNetworkEvents([]);
-    updateRunStatus("booting");
-    postToRunner({
-      channel: RUNNER_CHANNEL,
-      type: "reload",
-      payload: { sessionId: session.sessionId },
-    });
+    void startRunSession(present.activePath);
   }
 
   function handleAllowRunDomain(domain: string) {
